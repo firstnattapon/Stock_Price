@@ -24,13 +24,14 @@ Rent Gradient v2 — ชั้นแผนที่ (Layers): Isochrone · CBD �
 เพิ่ม view ใหม่ใต้แผนที่ = 1 ฟังก์ชัน + 1 แถวใน ``VIEWS``
 """
 
+from __future__ import annotations
+
 import streamlit as st
 import folium
 from folium.plugins import Fullscreen, MeasureControl, MousePosition
-from branca.element import Element, MacroElement, Template
+from branca.element import MacroElement, Template
 from streamlit_folium import st_folium
 import requests
-import shapely
 from shapely.geometry import LineString, shape, mapping, box
 from shapely.ops import unary_union
 from shapely import wkt
@@ -49,7 +50,6 @@ import hashlib
 import pickle
 import os
 import re
-import sys
 import threading
 from pathlib import Path
 import zipfile
@@ -69,25 +69,12 @@ try:
     from scipy.sparse.csgraph import dijkstra as csgraph_dijkstra
     from scipy import ndimage as ndi
     HAS_SCIPY: bool = True
-    _ORIG_CSGRAPH_DIJKSTRA = csgraph_dijkstra
 except Exception:
     HAS_SCIPY = False
-    _ORIG_CSGRAPH_DIJKSTRA = None
 
 # Space Syntax cannot run without scipy (graph search, ranks) — unlike the optional accelerators above
 from scipy.sparse.csgraph import connected_components, dijkstra
 from scipy.stats import rankdata
-
-# Optional compiled / vectorized fast-path kernels (falls back transparently if unavailable)
-try:
-    _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
-    if _REPO_ROOT not in sys.path:
-        sys.path.insert(0, _REPO_ROOT)
-    import rent_gradient_fast as _fast
-    HAS_FAST: bool = bool(HAS_SCIPY and getattr(_fast, "HAS_NUMBA", False))
-except Exception:
-    _fast = None
-    HAS_FAST = False
 
 
 # ============================================================================
@@ -95,10 +82,9 @@ except Exception:
 # ============================================================================
 
 PAGE_CONFIG: Dict[str, Any] = {
-    "page_title": "Rent Gradient — Bid-Rent & Space Syntax Studio",
+    "page_title": "Rent Gradient v2 — ชั้นแผนที่",
     "page_icon": "🗺️",
     "layout": "wide",
-    "initial_sidebar_state": "expanded",
 }
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -507,10 +493,7 @@ SCN_COLOR_MODES: Dict[str, str] = {
 def _remote_payload() -> Optional[Dict[str, Any]]:
     """Saved defaults from the project JSON — fetched once per server process (not once per session)."""
     try:
-        resp = (
-            _fast.http_get(requests, DEFAULT_CONFIG["JSON_URL"], timeout=TIMEOUT_INIT)
-            if _fast is not None else requests.get(DEFAULT_CONFIG["JSON_URL"], timeout=TIMEOUT_INIT)
-        )
+        resp = requests.get(DEFAULT_CONFIG["JSON_URL"], timeout=TIMEOUT_INIT)
         if resp.status_code == 200:
             data = resp.json()
             return data if isinstance(data, dict) else None
@@ -992,17 +975,15 @@ def _anchor_projection(lat: float, lon: float) -> Transformer:
 def anchor_study_polygon(lat: float, lon: float, radius_m: float):
     """Download footprint with 20% buffer, independent of seed and isochrones."""
     from shapely.geometry import Point
+    from shapely.ops import transform
     from pyproj.enums import TransformDirection
 
     if not 1000 <= radius_m <= 20000:
         raise ValueError("Study radius must be between 1 and 20 km.")
     projection = _anchor_projection(lat, lon)
-    circle = Point(0, 0).buffer(radius_m * (1 + ANCHOR_CONFIG["buffer_ratio"]), quad_segs=64)
-    polygon = shapely.transform(
-        circle,
-        lambda xy: np.column_stack(
-            projection.transform(xy[:, 0], xy[:, 1], direction=TransformDirection.INVERSE)
-        ),
+    polygon = transform(
+        lambda x, y: projection.transform(x, y, direction=TransformDirection.INVERSE),
+        Point(0, 0).buffer(radius_m * (1 + ANCHOR_CONFIG["buffer_ratio"]), quad_segs=64),
     )
     if not polygon.is_valid or polygon.bounds[2] - polygon.bounds[0] > 180:
         raise ValueError("Study areas crossing the antimeridian are not supported.")
@@ -1244,40 +1225,22 @@ def find_cbd_anchors(
     # Distances from each exact row to every case's destinations: a by-product of
     # the base pass, so the probe re-runs Dijkstra only for rows it has not seen.
     case_sums: Dict[int, np.ndarray] = {}
-    use_fast_dijkstra = bool(HAS_FAST and csgraph_dijkstra is _ORIG_CSGRAPH_DIJKSTRA)
-    eligible_mask = np.zeros(n, dtype=bool)
-    eligible_mask[eligible] = True
-    if use_fast_dijkstra:
-        source_is_base = np.arange(len(sources)) < n_ref
-        elig_sums, cr_all, p_sum, cp_sum, co_sum = _fast.anchor_dijkstra_fast(
-            matrix.indptr, matrix.indices, matrix.data,
-            sources, source_is_base, eligible_mask, case_inside, n, True,
-        )
-        if n_ref > 0:
-            ref_c[:] = (n_destinations - 1) / elig_sums[:n_ref]
-        pivot_sum = p_sum
-        if cases:
-            case_pivot_sum = cp_sum
-            case_outer_sum = co_sum
-            case_ref_sum[:] = cr_all
-            case_sums.update((int(i), row) for i, row in zip(sources, cr_all))
-    else:
-        filled = 0
-        for part, rows_d in _dijkstra_batches(matrix, sources):
-            position = np.arange(filled, filled + len(part))
-            is_base = position < n_ref
+    filled = 0
+    for part, rows_d in _dijkstra_batches(matrix, sources):
+        position = np.arange(filled, filled + len(part))
+        is_base = position < n_ref
+        if is_base.any():
+            ref_c[position[is_base]] = (n_destinations - 1) / rows_d[is_base][:, eligible].sum(axis=1)
+            pivot_sum += rows_d[is_base].sum(axis=0)
+        if cases:  # per-case sums over the pivots that fall inside each perturbed circle
             if is_base.any():
-                ref_c[position[is_base]] = (n_destinations - 1) / rows_d[is_base][:, eligible].sum(axis=1)
-                pivot_sum += rows_d[is_base].sum(axis=0)
-            if cases:  # per-case sums over the pivots that fall inside each perturbed circle
-                if is_base.any():
-                    case_pivot_sum += rows_d[is_base].T @ case_float[part[is_base]]
-                if (~is_base).any():
-                    case_outer_sum += rows_d[~is_base].T @ case_float[part[~is_base]]
-                chunk = rows_d @ case_float
-                case_ref_sum[position] = chunk
-                case_sums.update((int(i), row) for i, row in zip(part, chunk))
-            filled += len(part)
+                case_pivot_sum += rows_d[is_base].T @ case_float[part[is_base]]
+            if (~is_base).any():
+                case_outer_sum += rows_d[~is_base].T @ case_float[part[~is_base]]
+            chunk = rows_d @ case_float
+            case_ref_sum[position] = chunk
+            case_sums.update((int(i), row) for i, row in zip(part, chunk))
+        filled += len(part)
     ref_mean, ref_std = float(ref_c.mean()), float(ref_c.std())
 
     # Stratified (Horvitz-Thompson) estimate of the summed distance to each case's
@@ -1319,18 +1282,6 @@ def find_cbd_anchors(
     def ensure_exact(candidates):
         """Exact closeness for every candidate lacking it (one shared row each)."""
         missing = [int(i) for i in candidates if int(i) not in exact_c]
-        if use_fast_dijkstra and missing:
-            miss_arr = np.asarray(missing, dtype=np.int32)
-            es, cr, _, _, _ = _fast.anchor_dijkstra_fast(
-                matrix.indptr, matrix.indices, matrix.data,
-                miss_arr, np.zeros(len(miss_arr), dtype=np.uint8),
-                eligible_mask, case_inside, n, False,
-            )
-            for i, s_val in zip(missing, es):
-                exact_c[i] = float((n_destinations - 1) / s_val)
-            if cases:
-                case_sums.update((i, row) for i, row in zip(missing, cr))
-            return len(missing)
         for part, rows_d in _dijkstra_batches(matrix, missing):
             for i, c in zip(part, (n_destinations - 1) / rows_d[:, eligible].sum(axis=1)):
                 exact_c[int(i)] = float(c)
@@ -1398,17 +1349,8 @@ def find_cbd_anchors(
             order = np.lexsort((cand, -approx))
             picks.append(cand[order[:int(ANCHOR_CONFIG["stability_top_m"])]])
         needed = sorted({int(i) for pick in picks for i in pick} - case_sums.keys())
-        if use_fast_dijkstra and needed:
-            need_arr = np.asarray(needed, dtype=np.int32)
-            _, cr, _, _, _ = _fast.anchor_dijkstra_fast(
-                matrix.indptr, matrix.indices, matrix.data,
-                need_arr, np.zeros(len(need_arr), dtype=np.uint8),
-                eligible_mask, case_inside, n, False,
-            )
-            case_sums.update((i, row) for i, row in zip(needed, cr))
-        else:
-            for part, rows_d in _dijkstra_batches(matrix, needed):
-                case_sums.update((int(i), row) for i, row in zip(part, rows_d @ case_float))
+        for part, rows_d in _dijkstra_batches(matrix, needed):
+            case_sums.update((int(i), row) for i, row in zip(part, rows_d @ case_float))
         reach_limit = float(radial_distance.max())
         out = []
         for k, case in enumerate(cases):
@@ -1689,25 +1631,17 @@ def _component_axes(labels: np.ndarray, n: int, centroids: bool = False) -> Tupl
     (a rectangle with sides a >= b has variances a²/12 and b²/12). With ``centroids`` the
     centre ``(x, y)`` of every cell (pixels) follows as the third and fourth arrays.
     """
-    if HAS_FAST and n > 0:
-        area, _perim, _touches, sx, sy, sxx, syy, sxy = _fast.parcel_label_stats_fast(labels, n)
-        count = np.maximum(area.astype(float), 1.0)
-        mx, my = sx / count, sy / count
-        cxx = sxx / count - mx ** 2 + 1 / 12
-        cyy = syy / count - my ** 2 + 1 / 12
-        cxy = sxy / count - mx * my
-    else:
-        flat = labels.ravel()
-        yy, xx = np.indices(labels.shape)
-        count = np.maximum(np.bincount(flat, minlength=n + 1)[1:].astype(float), 1.0)
+    flat = labels.ravel()
+    yy, xx = np.indices(labels.shape)
+    count = np.maximum(np.bincount(flat, minlength=n + 1)[1:].astype(float), 1.0)
 
-        def moment(values: np.ndarray) -> np.ndarray:
-            return np.bincount(flat, weights=values.ravel().astype(float), minlength=n + 1)[1:] / count
+    def moment(values: np.ndarray) -> np.ndarray:
+        return np.bincount(flat, weights=values.ravel().astype(float), minlength=n + 1)[1:] / count
 
-        mx, my = moment(xx), moment(yy)
-        cxx = moment(xx * xx) - mx ** 2 + 1 / 12  # +1/12: variance of a pixel's own footprint
-        cyy = moment(yy * yy) - my ** 2 + 1 / 12
-        cxy = moment(xx * yy) - mx * my
+    mx, my = moment(xx), moment(yy)
+    cxx = moment(xx * xx) - mx ** 2 + 1 / 12  # +1/12: variance of a pixel's own footprint
+    cyy = moment(yy * yy) - my ** 2 + 1 / 12
+    cxy = moment(xx * yy) - mx * my
     half_trace = (cxx + cyy) / 2
     spread = np.sqrt(np.maximum(half_trace ** 2 - (cxx * cyy - cxy ** 2), 0.0))
     major = np.sqrt(12.0 * (half_trace + spread))
@@ -1742,28 +1676,6 @@ def _parcel_cells(rgba: np.ndarray, m_per_px: float) -> Dict[str, Any]:
               if cfg["closing_size"] > 1 else ink)
     labels, n = ndi.label(~closed)  # 4-connected free cells; 8-connected lines already separate them
     if n == 0:
-        return out
-    if HAS_FAST:
-        area_px, perimeter_px, touches_u8, sx, sy, sxx, syy, sxy = _fast.parcel_label_stats_fast(labels, n)
-        touches_edge = touches_u8.astype(bool)
-        giant = area_px > cfg["giant_cell_ratio"] * labels.size
-        keep = ~touches_edge & ~giant & (area_px >= cfg["speck_px"])
-        out.update(coverage=float(1.0 - area_px[giant].sum() / labels.size), cell_count=int(keep.sum()))
-        if int(keep.sum()) < cfg["min_cells"]:
-            return out
-        line_px = float(np.clip(ink.sum() / max(perimeter_px[keep].sum() / 2.0, 1.0), 0.5, 8.0))
-        parcel_px = area_px[keep] + perimeter_px[keep] * line_px / 2.0 + line_px ** 2
-        count_k = np.maximum(area_px[keep].astype(float), 1.0)
-        cx_k, cy_k = sx[keep] / count_k, sy[keep] / count_k
-        cxx = sxx[keep] / count_k - cx_k ** 2 + 1 / 12
-        cyy = syy[keep] / count_k - cy_k ** 2 + 1 / 12
-        cxy = sxy[keep] / count_k - cx_k * cy_k
-        half_trace = (cxx + cyy) / 2
-        spread = np.sqrt(np.maximum(half_trace ** 2 - (cxx * cyy - cxy ** 2), 0.0))
-        major_k = np.sqrt(12.0 * (half_trace + spread))
-        minor_k = np.sqrt(12.0 * np.maximum(half_trace - spread, 1e-9))
-        out.update(data=True, area_m2=parcel_px * m_per_px ** 2,
-                   aspect=(major_k + line_px) / (minor_k + line_px), cx=cx_k, cy=cy_k)
         return out
     area_px = np.bincount(labels.ravel(), minlength=n + 1)[1:]
     edge = np.unique(np.concatenate((labels[0], labels[-1], labels[:, 0], labels[:, -1])))
@@ -1821,9 +1733,6 @@ def parcel_features(rgba: np.ndarray, m_per_px: float) -> Dict[str, Any]:
 def _classify_colors(rgba: np.ndarray, legend: List[Dict[str, Any]], tolerance: float) -> np.ndarray:
     """Nearest-legend-colour class per pixel (-1 = transparent / no colour within tolerance),
     then a 3x3 majority vote so thin outlines and text do not count as a class."""
-    if HAS_FAST and len(legend) > 0:
-        legend_rgb = np.asarray([entry["rgb"][:3] for entry in legend], dtype=np.float64)
-        return _fast.classify_colors_fast(rgba, legend_rgb, tolerance, PARCEL_CONFIG["alpha_threshold"])
     h, w = rgba.shape[:2]
     rgb = rgba[..., :3].astype(np.float32)
     best = np.full((h, w), np.inf, dtype=np.float32)
@@ -1875,8 +1784,8 @@ EVIDENCE_CONFIG: Dict[str, Any] = {
     "confidence": {"parcel_ok": 0.50, "coverage_min": 0.60, "coverage_medium": 0.40},
     "stability": {"shrink": 0.8, "grow": 1.2, "shift": 0.2, "shift_max_m": 1000.0, "stable": 0.05, "check": 0.15},
 }
-_WEB_MERCATOR = _fast.WEB_MERCATOR if _fast is not None else Transformer.from_crs("EPSG:4326", "EPSG:3857", always_xy=True)
-_WEB_MERCATOR_INV = _fast.WEB_MERCATOR_INV if _fast is not None else Transformer.from_crs("EPSG:3857", "EPSG:4326", always_xy=True)
+_WEB_MERCATOR = Transformer.from_crs("EPSG:4326", "EPSG:3857", always_xy=True)
+_WEB_MERCATOR_INV = Transformer.from_crs("EPSG:3857", "EPSG:4326", always_xy=True)
 
 
 def _wms_window(lat: float, lon: float, window_m: float) -> Tuple[float, float, float, float]:
@@ -1933,8 +1842,7 @@ def fetch_wms_image(
     except Exception:
         pass  # unreadable cache entry: fetch again
     try:
-        http_get = (lambda url, **kw: _fast.http_get(requests, url, **kw)) if _fast is not None else requests.get
-        response = http_get(
+        response = requests.get(
             LONGDO_WMS_URL, params=params, timeout=EVIDENCE_CONFIG["timeout_s"],
             headers={"User-Agent": "Rent_Gradient-evidence/1.0"},
         )
@@ -2035,8 +1943,6 @@ def estimate_evidence_requests(center: Tuple[float, float], radius_m: float) -> 
 # -------------------------------------------------------------- plan: colours → peak zone
 def _legend_lut(legend: List[Dict[str, Any]], tolerance: float) -> np.ndarray:
     """Class (or -1) for every 5-bit-per-channel RGB value: one table look-up per pixel."""
-    if _fast is not None:
-        return _fast.cached_legend_lut(legend, tolerance)
     idx = np.arange(32768)
     rgb = np.stack([((idx >> 10) & 31) * 8 + 4, ((idx >> 5) & 31) * 8 + 4, (idx & 31) * 8 + 4],
                    axis=1).astype(np.float32)
@@ -2068,22 +1974,6 @@ def _plan_tile_shares(rgba: np.ndarray, lut: np.ndarray, n_classes: int, cells: 
     """
     if rgba.ndim != 3 or rgba.shape[2] != 4 or rgba.shape[0] != rgba.shape[1] or rgba.shape[0] % cells:
         raise ValueError(f"unexpected plan image shape {rgba.shape}")
-    if HAS_FAST:
-        shares_u32, painted_n, explained_n, red_n, red_sum, hist4 = _fast.plan_tile_shares_fast(
-            rgba, lut, n_classes, cells, PARCEL_CONFIG["alpha_threshold"],
-        )
-        px = rgba.shape[0] // cells
-        shares = shares_u32.astype(np.uint16) if (px * px) <= 65535 else shares_u32
-        nz = np.flatnonzero(hist4)
-        return {
-            "shares": shares,
-            "painted": int(painted_n),
-            "explained": int(explained_n),
-            "pixels": int(rgba.shape[0] * rgba.shape[1]),
-            "red_pixels": int(red_n),
-            "red_sum": red_sum,
-            "colours": {int(v): int(hist4[v]) for v in nz},
-        }
     painted = rgba[..., 3] > PARCEL_CONFIG["alpha_threshold"]
     key = ((rgba[..., 0] >> 3).astype(np.int32) << 10) | ((rgba[..., 1] >> 3).astype(np.int32) << 5) \
         | (rgba[..., 2] >> 3).astype(np.int32)
@@ -3161,42 +3051,12 @@ def build_rent_nodes_geojson(
     r_lo, r_hi = min(r_at_0, r_at_max), max(r_at_0, r_at_max)
     r_span = (r_hi - r_lo) or 1.0
 
-    lons: List[float] = []
-    lats: List[float] = []
+    out_features: List[Dict[str, Any]] = []
     for f in feats:
         try:
             lon, lat = f["geometry"]["coordinates"]
         except (KeyError, ValueError, TypeError):
             continue
-        lons.append(lon)
-        lats.append(lat)
-    if not lons:
-        return {"type": "FeatureCollection", "features": []}
-
-    if _fast is not None and HAS_SCIPY:
-        dists = _fast.haversine_km_batch(
-            anchor_lat, anchor_lon,
-            np.asarray(lats, dtype=np.float64),
-            np.asarray(lons, dtype=np.float64),
-        )
-        rents = float(r0) * np.exp(-float(lam) * np.maximum(dists, 0.0))
-        norms = (rents - r_lo) / r_span
-        out_features: List[Dict[str, Any]] = [
-            {
-                "type": "Feature",
-                "geometry": {"type": "Point", "coordinates": [lon, lat]},
-                "properties": {
-                    "type": "rent_node",
-                    "rent": round(rent, 2),
-                    "color": rent_color_for_norm(norm),
-                },
-            }
-            for lon, lat, rent, norm in zip(lons, lats, rents.tolist(), norms.tolist())
-        ]
-        return {"type": "FeatureCollection", "features": out_features}
-
-    out_features = []
-    for lon, lat in zip(lons, lats):
         rent = predict_rent(haversine_km(anchor_lat, anchor_lon, lat, lon), r0, lam)
         norm = (rent - r_lo) / r_span
         out_features.append(
@@ -3245,11 +3105,11 @@ def ring_coverage_areas_km2(
         return None
     try:
         from shapely.geometry import Point
+        from shapely.ops import transform
 
         projection = _anchor_projection(anchor_lat, anchor_lon)
-        geom = shapely.transform(
-            shape(coverage_geojson),
-            lambda xy: np.column_stack(projection.transform(xy[:, 0], xy[:, 1])),
+        geom = transform(
+            lambda x, y, z=None: projection.transform(x, y), shape(coverage_geojson)
         )
         if geom.is_empty:
             return None
@@ -3257,12 +3117,11 @@ def ring_coverage_areas_km2(
             geom = geom.buffer(0)
         origin = Point(0.0, 0.0)
         areas: List[float] = []
-        prev_outer = None
         for i in range(n_rings):
             outer = origin.buffer(step_km * (i + 1) * 1000.0, quad_segs=64)
-            band = outer.difference(prev_outer) if prev_outer is not None else outer
+            inner = origin.buffer(step_km * i * 1000.0, quad_segs=64) if i else None
+            band = outer.difference(inner) if inner is not None else outer
             areas.append(float(band.intersection(geom).area) / 1e6)
-            prev_outer = outer
         return areas
     except Exception:
         return None
@@ -3285,40 +3144,21 @@ def count_nodes_per_ring(
     counts: List[int] = [0] * n_rings
     closeness_per_ring: List[List[float]] = [[] for _ in range(n_rings)]
     outside = 0
-    feats = (nodes_geojson or {}).get("features") or []
-    if not feats:
-        return counts, closeness_per_ring, outside
-
-    lons: List[float] = []
-    lats: List[float] = []
-    cvals: List[float] = []
-    for f in feats:
+    for f in ((nodes_geojson or {}).get("features") or []):
         try:
             lon, lat = f["geometry"]["coordinates"]
         except (KeyError, ValueError, TypeError):
             continue
-        lons.append(lon)
-        lats.append(lat)
-        cvals.append(float((f.get("properties") or {}).get("closeness", 0.0)))
-    if not lons:
-        return counts, closeness_per_ring, outside
-
-    if _fast is not None and HAS_SCIPY:
-        dists = _fast.haversine_km_batch(
-            anchor_lat, anchor_lon,
-            np.asarray(lats, dtype=np.float64),
-            np.asarray(lons, dtype=np.float64),
-        ).tolist()
-    else:
-        dists = [haversine_km(anchor_lat, anchor_lon, lat, lon) for lat, lon in zip(lats, lons)]
-
-    for d_km, cv in zip(dists, cvals):
-        idx = _ring_index_for_distance(d_km, step_km, n_rings)
+        idx = _ring_index_for_distance(
+            haversine_km(anchor_lat, anchor_lon, lat, lon), step_km, n_rings
+        )
         if idx is None:
             outside += 1
             continue
         counts[idx] += 1
-        closeness_per_ring[idx].append(cv)
+        closeness_per_ring[idx].append(
+            float((f.get("properties") or {}).get("closeness", 0.0))
+        )
     return counts, closeness_per_ring, outside
 
 
@@ -3645,10 +3485,7 @@ def safe_fetch_isochrone(
     }
 
     try:
-        response = (
-            _fast.http_get(requests, url, params=params, timeout=TIMEOUT_API)
-            if _fast is not None else requests.get(url, params=params, timeout=TIMEOUT_API)
-        )
+        response = requests.get(url, params=params, timeout=TIMEOUT_API)
 
         if response.status_code == 200:
             data = response.json()
@@ -4072,10 +3909,7 @@ def import_bundle_zip(bundle_bytes: bytes) -> Dict[str, Any]:
 def download_github_bundle() -> Tuple[Optional[bytes], Optional[str]]:
     """Download fixed-source bundle ZIP from GitHub."""
     try:
-        response = (
-            _fast.http_get(requests, GITHUB_BUNDLE_URL, timeout=TIMEOUT_GITHUB_DOWNLOAD)
-            if _fast is not None else requests.get(GITHUB_BUNDLE_URL, timeout=TIMEOUT_GITHUB_DOWNLOAD)
-        )
+        response = requests.get(GITHUB_BUNDLE_URL, timeout=TIMEOUT_GITHUB_DOWNLOAD)
         response.raise_for_status()
         return response.content, None
     except requests.RequestException as e:
@@ -4231,27 +4065,20 @@ def compute_weighted_closeness(
     nodelist = list(G_lcc.nodes)
     csr = _collapsed_csr(G_lcc, nodelist, default_length=1.0)
 
-    use_fast_dijkstra = bool(HAS_FAST and csgraph_dijkstra is _ORIG_CSGRAPH_DIJKSTRA)
     if n <= NETWORK_CONFIG["closeness_exact_threshold"]:
         # all-pairs ที่ n <= 3000 (<= ~72 MB); แถวต่อแถวผ่านตัวช่วยเดียวกับ anchor search
-        if use_fast_dijkstra:
-            sums = _fast.closeness_exact_fast(csr.indptr, csr.indices, csr.data, n)
-        else:
-            sums = np.empty(n)
-            for part, rows_d in _dijkstra_batches(csr, np.arange(n)):
-                sums[part] = rows_d.sum(axis=1)
+        sums = np.empty(n)
+        for part, rows_d in _dijkstra_batches(csr, np.arange(n)):
+            sums[part] = rows_d.sum(axis=1)
         k_eff = n - 1
         method = "exact-scipy"
     else:
         k = min(NETWORK_CONFIG["closeness_k_pivots"], n)
         rng = np.random.default_rng(42)
         pivots = rng.choice(n, size=k, replace=False)
-        if use_fast_dijkstra:
-            sums = _fast.closeness_pivot_fast(csr.indptr, csr.indices, csr.data, pivots, n)
-        else:
-            sums = np.zeros(n)
-            for _part, rows_d in _dijkstra_batches(csr, pivots):
-                sums += rows_d.sum(axis=0)
+        sums = np.zeros(n)
+        for _part, rows_d in _dijkstra_batches(csr, pivots):
+            sums += rows_d.sum(axis=0)
         k_eff = k
         method = "pivot-approx"
 
@@ -4295,56 +4122,37 @@ def _compute_centrality_impl(
     # Betweenness centrality (on undirected projection)
     # กราฟใหญ่: ประมาณค่าด้วย k-source sampling (เร็วขึ้นหลายสิบเท่า,
     # อันดับความสำคัญของถนนแทบไม่เปลี่ยน) — seed คงที่เพื่อผลซ้ำได้
-    k_samples = min(NETWORK_CONFIG["betweenness_k_samples"], node_count) if is_large_graph else None
-    betweenness_cent: Optional[Dict[Any, float]] = (
-        _fast.edge_betweenness_for_multigraph(G_undir, k_samples=k_samples, seed=42)
-        if HAS_FAST else None
-    )
-    if betweenness_cent is None:
-        if is_large_graph:
-            raw_bet: Dict[Any, float] = nx.edge_betweenness_centrality(
-                G_undir, k=k_samples, weight="length", seed=42
-            )
-        else:
-            raw_bet = nx.edge_betweenness_centrality(G_undir, weight="length")
-        # MultiGraph results are keyed (u, v, key); the lookups below use (u, v).
-        betweenness_cent = edge_scores_by_pair(raw_bet)
+    if is_large_graph:
+        k_samples = min(NETWORK_CONFIG["betweenness_k_samples"], node_count)
+        betweenness_cent: Dict[Any, float] = nx.edge_betweenness_centrality(
+            G_undir, k=k_samples, weight="length", seed=42
+        )
+    else:
+        betweenness_cent = nx.edge_betweenness_centrality(G_undir, weight="length")
+    # MultiGraph results are keyed (u, v, key); the lookups below use (u, v).
+    betweenness_cent = edge_scores_by_pair(betweenness_cent)
     max_bet = max(betweenness_cent.values()) if betweenness_cent else 1.0
 
     # Public colormap registry (Matplotlib >= 3.5).
     # matplotlib.cm.get_cmap was removed in newer Matplotlib releases.
-    plasma_lut = _fast.plasma_hex_lut() if _fast is not None else None
-    cmap_bet = None if plasma_lut is not None else matplotlib.colormaps["plasma"]
-    w_base = NETWORK_CONFIG["edge_weight_base"]
-    w_mult = NETWORK_CONFIG["edge_weight_multiplier"]
-    nodes_dict = G.nodes
+    cmap_bet = matplotlib.colormaps["plasma"]
 
     # ---- Build edge GeoJSON features ----
     edges_geojson: List[Dict[str, Any]] = []
     for u, v, _k, data in G.edges(keys=True, data=True):
-        score = betweenness_cent.get((u, v) if u <= v else (v, u), 0.0)
+        score = betweenness_cent.get(tuple(sorted((u, v))), 0.0)
         norm_score = score / max_bet if max_bet > 0 else 0.0
 
-        geom_obj = data.get("geometry")
-        if geom_obj is not None:
-            if getattr(geom_obj, "geom_type", None) == "LineString":
-                geom: Dict[str, Any] = {"type": "LineString", "coordinates": list(geom_obj.coords)}
-            else:
-                geom = mapping(geom_obj)
+        if "geometry" in data:
+            geom = mapping(data["geometry"])
         else:
-            nu, nv = nodes_dict[u], nodes_dict[v]
             geom = {
                 "type": "LineString",
                 "coordinates": [
-                    [nu["x"], nu["y"]],
-                    [nv["x"], nv["y"]],
+                    [G.nodes[u]["x"], G.nodes[u]["y"]],
+                    [G.nodes[v]["x"], G.nodes[v]["y"]],
                 ],
             }
-
-        if plasma_lut is not None:
-            hex_color = plasma_lut[255 if norm_score >= 1.0 else (0 if norm_score <= 0.0 else int(norm_score * 256))]
-        else:
-            hex_color = colors.to_hex(cmap_bet(norm_score))
 
         edges_geojson.append(
             {
@@ -4353,8 +4161,11 @@ def _compute_centrality_impl(
                 "properties": {
                     "type": "road",
                     "betweenness": norm_score,
-                    "color": hex_color,
-                    "stroke_weight": w_base + norm_score * w_mult,
+                    "color": colors.to_hex(cmap_bet(norm_score)),
+                    "stroke_weight": (
+                        NETWORK_CONFIG["edge_weight_base"]
+                        + norm_score * NETWORK_CONFIG["edge_weight_multiplier"]
+                    ),
                 },
             }
         )
@@ -4577,64 +4388,17 @@ def build_segment_network(graph: Any) -> SegmentNetwork:
     lat0, lon0 = float(node_lonlat[:, 1].mean()), float(node_lonlat[:, 0].mean())
     node_xy = _to_xy(node_lonlat[:, 0], node_lonlat[:, 1], lon0, lat0)
 
-    edge_list = list(graph.edges(data=True))
-    geom_coords: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
-    if HAS_SCIPY and edge_list:
-        geoms = []
-        geom_eidx: List[int] = []
-        for ei, (_u, _v, data) in enumerate(edge_list):
-            g = data.get("geometry")
-            if isinstance(g, shapely.Geometry) and getattr(g, "coords", None) is not None:
-                geoms.append(g)
-                geom_eidx.append(ei)
-        if geoms:
-            all_c, g_idx = shapely.get_coordinates(geoms, return_index=True)
-            all_c_r = np.round(all_c, 6)
-            counts = np.bincount(g_idx, minlength=len(geoms))
-            starts = np.empty(len(geoms) + 1, dtype=np.int64)
-            starts[0] = 0
-            np.cumsum(counts, out=starts[1:])
-            for gi, ei in enumerate(geom_eidx):
-                s0, s1 = int(starts[gi]), int(starts[gi + 1])
-                if s1 - s0 >= 2:
-                    geom_coords[ei] = (all_c[s0:s1], all_c_r[s0:s1])
-
-    node_ll_r = np.round(node_lonlat, 6).tolist()
     found: Dict[Tuple[Any, ...], Tuple[np.ndarray, Dict[str, Any]]] = {}
-    for ei, (u, v, data) in enumerate(edge_list):
+    for u, v, data in graph.edges(data=True):
         iu, iv = index[u], index[v]
-        cached_pts = geom_coords.get(ei)
-        if cached_pts is not None:
-            pts, pts_r = cached_pts
-            pu, pv = node_lonlat[iu], node_lonlat[iv]
-            d0u = (pts[0, 0] - pu[0]) ** 2 + (pts[0, 1] - pu[1]) ** 2
-            d0v = (pts[0, 0] - pv[0]) ** 2 + (pts[0, 1] - pv[1]) ** 2
-            if d0u > d0v:
-                pts, pts_r = pts[::-1], pts_r[::-1]
-            if iu > iv:
-                iu, iv, pts, pts_r = iv, iu, pts[::-1], pts_r[::-1]
-            forward = tuple(pts_r.ravel().tolist())
-            if iu == iv:
-                backward = tuple(pts_r[::-1].ravel().tolist())
-                if backward < forward:
-                    pts, forward = pts[::-1], backward
-        else:
-            pts = _edge_lonlat(data, node_lonlat[iu], node_lonlat[iv])
-            if iu > iv:
-                iu, iv, pts = iv, iu, pts[::-1]
-            if len(pts) == 2 and data.get("geometry") is None:
-                ru, rv = node_ll_r[iu], node_ll_r[iv]
-                forward = (ru[0], ru[1], rv[0], rv[1])
-                if iu == iv:
-                    backward = (rv[0], rv[1], ru[0], ru[1])
-                    if backward < forward:
-                        pts, forward = pts[::-1], backward
-            else:
-                forward = tuple(np.round(pts, 6).ravel().tolist())
-                if iu == iv:
-                    backward = tuple(np.round(pts[::-1], 6).ravel().tolist())
-                    if backward < forward:
-                        pts, forward = pts[::-1], backward
+        pts = _edge_lonlat(data, node_lonlat[iu], node_lonlat[iv])
+        if iu > iv:
+            iu, iv, pts = iv, iu, pts[::-1]
+        forward = tuple(np.round(pts, 6).ravel().tolist())
+        if iu == iv:                                 # a loop starts and ends at the same node: compare the
+            backward = tuple(np.round(pts[::-1], 6).ravel().tolist())   # whole outline to pick one direction
+            if backward < forward:
+                pts, forward = pts[::-1], backward
         key = (iu, iv, forward)
         if key not in found:                         # the reverse twin of a two-way street
             found[key] = (pts, data)
@@ -4645,61 +4409,34 @@ def build_segment_network(graph: Any) -> SegmentNetwork:
     n_seg = len(keys)
     seg_a = np.array([k[0] for k in keys], dtype=np.int64)
     seg_b = np.array([k[1] for k in keys], dtype=np.int64)
+    seg_len = np.empty(n_seg)
+    seg_bend = np.empty(n_seg)
+    seg_dir_a = np.empty((n_seg, 2))
+    seg_dir_b = np.empty((n_seg, 2))
+    seg_mid_xy = np.empty((n_seg, 2))
+    seg_mid_lonlat = np.empty((n_seg, 2))
+    seg_lonlat: List[np.ndarray] = []
+    seg_xy: List[np.ndarray] = []
+    seg_name: List[Optional[str]] = []
+    seg_highway: List[Optional[str]] = []
     tol = float(ANALYSIS_CONFIG["simplify_tolerance_m"])
-
-    if HAS_FAST:
-        seg_lonlat: List[np.ndarray] = []
-        seg_name: List[Optional[str]] = []
-        seg_highway: List[Optional[str]] = []
-        raw_len = np.empty(n_seg, dtype=np.float64)
-        pts_counts = np.empty(n_seg, dtype=np.int64)
-        for s, key in enumerate(keys):
-            pts, data = found[key]
-            seg_lonlat.append(pts)
-            pts_counts[s] = len(pts)
-            try:
-                raw_len[s] = float(data.get("length"))
-            except (TypeError, ValueError):
-                raw_len[s] = np.nan
-            seg_name.append(_first_text(data.get("name")))
-            seg_highway.append(_first_text(data.get("highway")))
-        offsets = np.empty(n_seg + 1, dtype=np.int64)
-        offsets[0] = 0
-        np.cumsum(pts_counts, out=offsets[1:])
-        all_ll = np.vstack(seg_lonlat)
-        all_xy = _to_xy(all_ll[:, 0], all_ll[:, 1], lon0, lat0)
-        seg_xy = [all_xy[offsets[s]:offsets[s + 1]] for s in range(n_seg)]
-        seg_len, seg_bend, seg_dir_a, seg_dir_b, seg_mid_xy, seg_mid_lonlat = _fast.polyline_batch_stats_fast(
-            all_xy, all_ll, offsets, node_xy, seg_a, seg_b, raw_len, tol
-        )
-    else:
-        seg_len = np.empty(n_seg)
-        seg_bend = np.empty(n_seg)
-        seg_dir_a = np.empty((n_seg, 2))
-        seg_dir_b = np.empty((n_seg, 2))
-        seg_mid_xy = np.empty((n_seg, 2))
-        seg_mid_lonlat = np.empty((n_seg, 2))
-        seg_lonlat = []
-        seg_xy = []
-        seg_name = []
-        seg_highway = []
-        for s, key in enumerate(keys):
-            pts, data = found[key]
-            xy = _to_xy(pts[:, 0], pts[:, 1], lon0, lat0)
-            chord = node_xy[seg_b[s]] - node_xy[seg_a[s]]
-            seg_dir_a[s], seg_dir_b[s], seg_bend[s] = _polyline_stats(xy, chord, tol)
-            try:
-                length = float(data.get("length"))
-            except (TypeError, ValueError):
-                length = float("nan")
-            if not np.isfinite(length) or length <= 0:
-                length = float(np.hypot(*np.diff(xy, axis=0).T).sum())
-            seg_len[s] = max(length, 0.1)
-            seg_mid_xy[s], seg_mid_lonlat[s] = _polyline_midpoints(xy, pts)
-            seg_lonlat.append(pts)
-            seg_xy.append(xy)
-            seg_name.append(_first_text(data.get("name")))
-            seg_highway.append(_first_text(data.get("highway")))
+    for s, key in enumerate(keys):
+        pts, data = found[key]
+        xy = _to_xy(pts[:, 0], pts[:, 1], lon0, lat0)
+        chord = node_xy[seg_b[s]] - node_xy[seg_a[s]]
+        seg_dir_a[s], seg_dir_b[s], seg_bend[s] = _polyline_stats(xy, chord, tol)
+        try:
+            length = float(data.get("length"))
+        except (TypeError, ValueError):
+            length = float("nan")
+        if not np.isfinite(length) or length <= 0:
+            length = float(np.hypot(*np.diff(xy, axis=0).T).sum())
+        seg_len[s] = max(length, 0.1)
+        seg_mid_xy[s], seg_mid_lonlat[s] = _polyline_midpoints(xy, pts)
+        seg_lonlat.append(pts)
+        seg_xy.append(xy)
+        seg_name.append(_first_text(data.get("name")))
+        seg_highway.append(_first_text(data.get("highway")))
     return _assemble_segment_network(
         (lat0, lon0), node_xy, seg_a, seg_b, seg_len, seg_bend, seg_dir_a, seg_dir_b, seg_mid_xy, seg_mid_lonlat,
         seg_lonlat, seg_xy, seg_name, seg_highway)
@@ -4718,34 +4455,31 @@ def _assemble_segment_network(
     """
     n_nodes, n_seg = len(node_xy), len(seg_a)
     # Legal moves: arrive at a node on one segment end, leave on a *different* segment's end.
-    if HAS_FAST:
-        tr_from, tr_to, tr_defl = _fast.assemble_transitions_fast(n_nodes, seg_a, seg_b, seg_dir_a, seg_dir_b)
-    else:
-        incident: List[List[Tuple[int, int]]] = [[] for _ in range(n_nodes)]
-        for s in range(n_seg):
-            incident[seg_a[s]].append((s, 0))
-            incident[seg_b[s]].append((s, 1))
-        moves_from: List[np.ndarray] = []
-        moves_to: List[np.ndarray] = []
-        moves_defl: List[np.ndarray] = []
-        for ends in incident:
-            k = len(ends)
-            if k < 2:
-                continue
-            segs = np.fromiter((e[0] for e in ends), dtype=np.int64, count=k)
-            side = np.fromiter((e[1] for e in ends), dtype=np.int64, count=k)
-            out = np.where(side[:, None] == 0, seg_dir_a[segs], seg_dir_b[segs])  # headings away from the node
-            deflection = 180.0 - np.degrees(np.arccos(np.clip(out @ out.T, -1.0, 1.0)))
-            arrive = np.where(side == 1, 2 * segs, 2 * segs + 1)
-            depart = np.where(side == 0, 2 * segs, 2 * segs + 1)
-            i_idx, j_idx = np.nonzero(segs[:, None] != segs[None, :])
-            moves_from.append(arrive[i_idx])
-            moves_to.append(depart[j_idx])
-            moves_defl.append(deflection[i_idx, j_idx])
-        empty_i, empty_f = np.empty(0, dtype=np.int64), np.empty(0)
-        tr_from = np.concatenate(moves_from) if moves_from else empty_i
-        tr_to = np.concatenate(moves_to) if moves_to else empty_i
-        tr_defl = np.concatenate(moves_defl) if moves_defl else empty_f
+    incident: List[List[Tuple[int, int]]] = [[] for _ in range(n_nodes)]
+    for s in range(n_seg):
+        incident[seg_a[s]].append((s, 0))
+        incident[seg_b[s]].append((s, 1))
+    moves_from: List[np.ndarray] = []
+    moves_to: List[np.ndarray] = []
+    moves_defl: List[np.ndarray] = []
+    for ends in incident:
+        k = len(ends)
+        if k < 2:
+            continue
+        segs = np.fromiter((e[0] for e in ends), dtype=np.int64, count=k)
+        side = np.fromiter((e[1] for e in ends), dtype=np.int64, count=k)
+        out = np.where(side[:, None] == 0, seg_dir_a[segs], seg_dir_b[segs])  # headings away from the node
+        deflection = 180.0 - np.degrees(np.arccos(np.clip(out @ out.T, -1.0, 1.0)))
+        arrive = np.where(side == 1, 2 * segs, 2 * segs + 1)
+        depart = np.where(side == 0, 2 * segs, 2 * segs + 1)
+        i_idx, j_idx = np.nonzero(segs[:, None] != segs[None, :])
+        moves_from.append(arrive[i_idx])
+        moves_to.append(depart[j_idx])
+        moves_defl.append(deflection[i_idx, j_idx])
+    empty_i, empty_f = np.empty(0, dtype=np.int64), np.empty(0)
+    tr_from = np.concatenate(moves_from) if moves_from else empty_i
+    tr_to = np.concatenate(moves_to) if moves_to else empty_i
+    tr_defl = np.concatenate(moves_defl) if moves_defl else empty_f
 
     adjacency = csr_matrix((np.ones(n_seg), (seg_a, seg_b)), shape=(n_nodes, n_nodes))
     _, labels = connected_components(adjacency, directed=False)
@@ -4821,8 +4555,6 @@ def _subtree_sums(pred: np.ndarray, weights: np.ndarray) -> np.ndarray:
     pointer jumping, then children are folded into parents one depth level at a time (deepest
     first), so the work stays inside numpy instead of a per-node Python loop.
     """
-    if HAS_FAST:
-        return _fast.subtree_sums_fast(pred, weights)
     n = len(pred)
     has_parent = pred >= 0
     total = np.asarray(weights, dtype=float).copy()
@@ -4882,13 +4614,6 @@ def _local_pass(
 ) -> Dict[float, Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]]:
     """Exact NC / TD (/ CH) for finite metric radii: one origin at a time, neighbourhood first."""
     n_seg = net.n_segments
-    if HAS_FAST:
-        def _tick_batch(count: int) -> None:
-            for _ in range(count):
-                tick()
-
-        raw = _fast.ss_local_pass_fast(depth_matrix, metric_matrix, n_seg, radii, with_choice, tick_batch=_tick_batch)
-        return {r: raw[float(r)] for r in radii}
     out = {r: _empty_counters(n_seg, with_choice) for r in radii}
     r_max = max(radii)
     for origin in range(n_seg):
@@ -4927,31 +4652,6 @@ def _global_pass(
     nc, td, ch = _empty_counters(n_seg, with_choice)
     rng = np.random.default_rng(seed)
     info: Dict[str, Any] = {"approximate": False, "pivots": 0, "sampled_components": 0}
-    if HAS_FAST:
-        def _tick_batch(count: int) -> None:
-            for _ in range(count):
-                tick()
-
-        for comp in np.unique(net.seg_component):
-            members = np.flatnonzero(net.seg_component == comp)
-            size = len(members)
-            nc[members] = size
-            exact = size <= max_exact
-            origins = members if exact else np.sort(rng.choice(members, size=min(n_pivots, size), replace=False))
-            scale = 1.0 if exact else size / len(origins)
-            if not exact:
-                info.update(approximate=True, pivots=int(len(origins)),
-                            sampled_components=info["sampled_components"] + 1)
-            td_part, ch_part = _fast.ss_global_component_fast(
-                depth_matrix, n_seg, members, origins, exact, scale, with_choice, tick_batch=_tick_batch
-            )
-            if exact:
-                td[origins] = td_part
-            else:
-                td[members] += td_part[members]
-            if with_choice and ch is not None and ch_part is not None:
-                ch += ch_part
-        return nc, td, ch, info
     for comp in np.unique(net.seg_component):
         members = np.flatnonzero(net.seg_component == comp)
         size = len(members)
@@ -5088,10 +4788,7 @@ def gradient_rgb(t: Any, palette: str = DEFAULT_PALETTE) -> np.ndarray:
 
 
 def gradient_hex(t: Any, palette: str = DEFAULT_PALETTE) -> List[str]:
-    rgb = gradient_rgb(t, palette)
-    if _fast is not None:
-        return _fast.rgb_float_to_hex_list(rgb)
-    return ["#%02x%02x%02x" % tuple(int(round(c * 255)) for c in row) for row in rgb]
+    return ["#%02x%02x%02x" % tuple(int(round(c * 255)) for c in row) for row in gradient_rgb(t, palette)]
 
 
 def gradient_css(palette: str = DEFAULT_PALETTE, direction: str = "90deg") -> str:
@@ -5213,43 +4910,15 @@ def segments_geojson(
 ) -> Dict[str, Any]:
     """FeatureCollection of the masked segments; ``columns`` become feature properties."""
     rows = np.arange(net.n_segments) if mask is None else np.flatnonzero(mask)
-    n_rows = len(rows)
-    if n_rows == 0:
-        return {"type": "FeatureCollection", "features": []}
-    row_list = rows.tolist()
-    seg_ll = net.seg_lonlat
-    parts = [seg_ll[s] for s in row_list]
-    all_coords = np.round(np.vstack(parts), precision).tolist()
-    col_names = list(columns.keys())
-    col_lists: List[List[Any]] = []
-    for name in col_names:
-        col = columns[name]
-        if isinstance(col, np.ndarray):
-            sub = col[rows]
-            if np.issubdtype(sub.dtype, np.floating):
-                vals = sub.tolist()
-                if not np.isfinite(sub).all():
-                    inf_p, inf_n = float("inf"), float("-inf")
-                    vals = [None if (v != v or v == inf_p or v == inf_n) else v for v in vals]
-                col_lists.append(vals)
-            else:
-                col_lists.append(sub.tolist())
-        else:
-            col_lists.append([_plain(col[s]) for s in row_list])
-    features: List[Dict[str, Any]] = []
-    pos = 0
-    for idx, s in enumerate(row_list):
-        cnt = len(parts[idx])
-        coords = all_coords[pos:pos + cnt]
-        pos += cnt
-        props: Dict[str, Any] = {"segment": s}
-        for ci, name in enumerate(col_names):
-            props[name] = col_lists[ci][idx]
-        features.append({
+    features = [
+        {
             "type": "Feature",
-            "geometry": {"type": "LineString", "coordinates": coords},
-            "properties": props,
-        })
+            "geometry": {"type": "LineString",
+                         "coordinates": np.round(net.seg_lonlat[s], precision).tolist()},
+            "properties": {"segment": int(s), **{name: _plain(col[s]) for name, col in columns.items()}},
+        }
+        for s in rows
+    ]
     return {"type": "FeatureCollection", "features": features}
 
 
@@ -5766,8 +5435,6 @@ def delta_hex(pct: Any, limit: float) -> List[str]:
     x = np.clip(np.nan_to_num(np.atleast_1d(np.asarray(pct, dtype=float)) / limit, nan=0.0), -1.0, 1.0)
     xs = np.linspace(-1.0, 1.0, len(stops))
     rgb = np.stack([np.interp(x, xs, stops[:, c]) for c in range(3)], axis=-1)
-    if _fast is not None:
-        return _fast.rgb_float_to_hex_list(rgb)
     return ["#%02x%02x%02x" % tuple(int(round(c * 255)) for c in row) for row in rgb]
 
 
@@ -5788,15 +5455,6 @@ def suggest_shortcut(net: SegmentNetwork, mask: np.ndarray, seed: int = 0) -> Op
     rng = np.random.default_rng(seed)
     origins = np.sort(rng.choice(shown, size=min(int(cfg["shortcut_origins"]), len(shown)), replace=False))
     matrix = state_matrix(net, "metric")
-    if HAS_FAST:
-        found_any, ratio, a, b, straight_m, road_m = _fast.suggest_shortcut_fast(
-            matrix, net.seg_mid_xy, shown, origins, float(lo), float(hi), float(cfg["shortcut_min_detour"])
-        )
-        if not found_any:
-            return None
-        points = [(float(net.seg_mid_lonlat[s, 1]), float(net.seg_mid_lonlat[s, 0])) for s in (int(a), int(b))]
-        return {"points": points, "detour": float(ratio), "straight_m": float(straight_m),
-                "road_m": float(road_m), "segments": (int(a), int(b))}
     best: Optional[Tuple[float, int, int, float, float]] = None
     for o in origins:
         straight = np.hypot(*(net.seg_mid_xy[shown] - net.seg_mid_xy[o]).T)
@@ -5948,672 +5606,58 @@ def _parse_kml_to_geojson() -> Optional[Dict[str, Any]]:
 # ----------------------------------------------------------------------------
 
 REMEMBER_VIEW: bool = True        # keep the user's zoom/centre when the map is rebuilt (browser sessionStorage)
-MAP_HEIGHT_PX: int = 760
+MAP_HEIGHT_PX: int = 900
 COORD_DECIMALS: int = 5           # ~1 m: all a screen can show; the stored results keep full precision
-TOOLTIP_STYLE = (
-    "<style>"
-    ".rgtip{border-collapse:collapse;font-size:12px;line-height:1.45;"
-    "font-family:'IBM Plex Sans Thai',system-ui,-apple-system,sans-serif}"
-    ".rgtip th{text-align:left;padding:2px 10px 2px 0;font-weight:500;opacity:.75;white-space:nowrap}"
-    ".rgtip td{text-align:right;padding:2px 0;font-weight:600;font-variant-numeric:tabular-nums}"
-    "</style>"
-)
+TOOLTIP_STYLE = ("<style>.rgtip th{text-align:left;padding-right:8px;font-weight:600}"
+                 ".rgtip td{text-align:right}</style>")
 
 # Colours of the map's own panels (legend, layer control, buttons, scale, popups, tooltips) in white and in black.
-# Neutral surfaces, softened text (no pure black/white), one calm teal link colour; the data colours drawn on the map
+# Neutral surfaces, softened text (no pure black/white), one calm link colour; the data colours drawn on the map
 # are not touched. The map lives in an iframe that cannot see Streamlit's theme, so both palettes are carried here
 # and ``prefers-color-scheme`` picks one (the setting Streamlit's "use system setting" follows).
 # Selectors start with ``html .leaflet-container`` so they outrank Leaflet's and the plugins' own stylesheets,
 # which folium puts after this block.
 MAP_CHROME_CSS = """<style>
-:root{--rg-panel:rgba(255,255,255,.94);--rg-text:#181c20;--rg-muted:#525d68;--rg-line:rgba(24,28,32,.14);
---rg-hover:rgba(15,118,110,.10);--rg-link:#0f6260;--rg-shadow:0 4px 16px rgba(15,23,42,.12),0 1px 3px rgba(15,23,42,.08);--rg-icon:none}
-@media (prefers-color-scheme:dark){:root{--rg-panel:rgba(22,26,32,.93);--rg-text:#eef1f5;--rg-muted:#9aa5b1;
---rg-line:rgba(255,255,255,.14);--rg-hover:rgba(45,212,191,.14);--rg-link:#5eead4;--rg-shadow:0 6px 22px rgba(0,0,0,.55),0 1px 4px rgba(0,0,0,.4);--rg-icon:invert(.88)}}
-html .leaflet-container{font-family:'IBM Plex Sans Thai',system-ui,-apple-system,sans-serif}
+:root{--rg-panel:rgba(255,255,255,.95);--rg-text:#1f2328;--rg-muted:#59636e;--rg-line:rgba(31,35,40,.16);
+--rg-hover:rgba(128,128,128,.18);--rg-link:#2a6db0;--rg-shadow:0 1px 6px rgba(0,0,0,.16);--rg-icon:none}
+@media (prefers-color-scheme:dark){:root{--rg-panel:rgba(33,37,43,.95);--rg-text:#e6e8eb;--rg-muted:#a0a9b3;
+--rg-line:rgba(255,255,255,.18);--rg-link:#7db3ea;--rg-shadow:0 1px 8px rgba(0,0,0,.6);--rg-icon:invert(.88)}}
 html .leaflet-container a{color:var(--rg-link)}
 html .leaflet-container .leaflet-bar,html .leaflet-container .leaflet-control-layers,
 html .leaflet-container .leaflet-control-measure{background:var(--rg-panel);color:var(--rg-text);
-border:1px solid var(--rg-line);box-shadow:var(--rg-shadow);background-clip:padding-box;
-border-radius:10px;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);overflow:hidden}
-html .leaflet-container .leaflet-control-layers-expanded{padding:8px 11px 9px}
+border:1px solid var(--rg-line);box-shadow:var(--rg-shadow);background-clip:padding-box}
 html .leaflet-container .leaflet-bar a{background-color:transparent;color:var(--rg-text);
-border-bottom-color:var(--rg-line);width:32px;height:32px;line-height:32px;transition:background-color .14s ease}
-html .leaflet-container .leaflet-bar a:last-child{border-bottom:none}
+border-bottom-color:var(--rg-line)}
 html .leaflet-container .leaflet-bar a:hover,html .leaflet-container .leaflet-bar a:focus{
 background-color:var(--rg-hover)}
 html .leaflet-container .leaflet-bar a.leaflet-disabled{color:var(--rg-muted)}
-html .leaflet-container .leaflet-control-layers-separator{border-top-color:var(--rg-line);margin:6px 0}
-html .leaflet-container .leaflet-control-layers label{display:flex;align-items:center;gap:6px;padding:2px 0;font-size:12.5px}
+html .leaflet-container .leaflet-control-layers-separator{border-top-color:var(--rg-line)}
 html .leaflet-container .leaflet-control-layers-toggle,html .leaflet-container .fullscreen-icon,
 html .leaflet-container .leaflet-control-measure .leaflet-control-measure-toggle{filter:var(--rg-icon)}
 html .leaflet-container .leaflet-control-measure h3,html .leaflet-container .leaflet-control-measure .tasks,
 html .leaflet-container .leaflet-control-measure .results .group{border-color:var(--rg-line)}
 html .leaflet-container .leaflet-control-scale-line,html .leaflet-container .leaflet-control-attribution,
 html .leaflet-container .leaflet-control-mouseposition{background:var(--rg-panel);color:var(--rg-text);
-text-shadow:none;box-shadow:none;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
-html .leaflet-container .leaflet-control-mouseposition{padding:3px 9px;border-radius:7px;
-border:1px solid var(--rg-line);font-size:11.5px;font-variant-numeric:tabular-nums;margin-bottom:6px;margin-right:6px}
-html .leaflet-container .leaflet-control-scale-line{border-color:var(--rg-muted);border-radius:0 0 4px 4px;font-size:11px}
+text-shadow:none;box-shadow:none}
+html .leaflet-container .leaflet-control-scale-line{border-color:var(--rg-muted)}
 html .leaflet-container .leaflet-popup-content-wrapper,html .leaflet-container .leaflet-popup-tip{
 background:var(--rg-panel);color:var(--rg-text);box-shadow:var(--rg-shadow)}
-html .leaflet-container .leaflet-popup-content-wrapper{border-radius:10px;border:1px solid var(--rg-line);
-backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
-html .leaflet-container a.leaflet-popup-close-button{color:var(--rg-muted);padding:6px 8px 0 0}
+html .leaflet-container a.leaflet-popup-close-button{color:var(--rg-muted)}
 html .leaflet-container .leaflet-tooltip{background:var(--rg-panel);border-color:var(--rg-line);
-color:var(--rg-text);box-shadow:var(--rg-shadow);border-radius:8px;padding:6px 10px;
-backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+color:var(--rg-text);box-shadow:var(--rg-shadow)}
 html .leaflet-container .leaflet-tooltip-top:before{border-top-color:var(--rg-panel)}
 html .leaflet-container .leaflet-tooltip-bottom:before{border-bottom-color:var(--rg-panel)}
 html .leaflet-container .leaflet-tooltip-left:before{border-left-color:var(--rg-panel)}
 html .leaflet-container .leaflet-tooltip-right:before{border-right-color:var(--rg-panel)}
 .rg-legend{background:var(--rg-panel);color:var(--rg-text);border:1px solid var(--rg-line);
-box-shadow:var(--rg-shadow);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
-.rg-legend-sep{height:1px;background:var(--rg-line);margin:7px 0}
+box-shadow:var(--rg-shadow)}
 .rg-muted{color:var(--rg-muted)}
-html .leaflet-container .rg-layer-all{display:flex;gap:5px;margin:0 0 7px;padding-bottom:7px;
+html .leaflet-container .rg-layer-all{display:flex;gap:4px;margin:0 0 5px;padding-bottom:5px;
 border-bottom:1px solid var(--rg-line)}
-html .leaflet-container .rg-layer-all button{flex:1;font:inherit;font-size:11.5px;font-weight:600;padding:4px 9px;
-cursor:pointer;white-space:nowrap;color:var(--rg-text);background:transparent;border:1px solid var(--rg-line);
-border-radius:6px;transition:background-color .14s ease,border-color .14s ease}
+html .leaflet-container .rg-layer-all button{flex:1;font:inherit;padding:2px 8px;cursor:pointer;white-space:nowrap;
+color:var(--rg-text);background:transparent;border:1px solid var(--rg-line);border-radius:4px}
 html .leaflet-container .rg-layer-all button:hover,html .leaflet-container .rg-layer-all button:focus{
-background:var(--rg-hover);border-color:var(--rg-link)}
-</style>"""
-
-# Theme-adaptive UI design system for the Streamlit shell (Light & Dark native via currentColor + one calm teal accent).
-APP_THEME_CSS = """<style>
-@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Thai:wght@400;500;600;700&display=swap');
-
-:root {
-    --rg-accent: #1f7a70;
-    --rg-accent-hover: #17635b;
-    --rg-accent-soft: color-mix(in srgb, #1f7a70 13%, transparent);
-    --rg-accent-border: color-mix(in srgb, #1f7a70 38%, transparent);
-    --rg-surface: color-mix(in srgb, currentColor 3.2%, transparent);
-    --rg-surface-strong: color-mix(in srgb, currentColor 5.5%, transparent);
-    --rg-line: color-mix(in srgb, currentColor 13%, transparent);
-    --rg-line-strong: color-mix(in srgb, currentColor 22%, transparent);
-    --rg-muted: color-mix(in srgb, currentColor 64%, transparent);
-    --rg-font: 'IBM Plex Sans Thai', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-    --rg-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
-}
-
-html, body, [data-testid="stAppViewContainer"] {
-    font-family: var(--rg-font) !important;
-}
-
-[data-testid="stHeader"] {
-    background: transparent !important;
-}
-
-.block-container {
-    padding-top: 1.4rem !important;
-    padding-bottom: 2.5rem !important;
-    max-width: 1680px !important;
-}
-
-h1, h2, h3, h4 {
-    font-family: var(--rg-font) !important;
-    letter-spacing: -0.015em;
-}
-
-/* ---- Sidebar geometry & calm rhythm ---- */
-@media (min-width: 960px) {
-    section[data-testid="stSidebar"] {
-        min-width: 348px !important;
-        max-width: 392px !important;
-    }
-}
-
-section[data-testid="stSidebar"] > div:first-child {
-    border-right: 1px solid var(--rg-line);
-}
-
-section[data-testid="stSidebar"] [data-testid="stVerticalBlock"] {
-    gap: 0.55rem;
-}
-
-section[data-testid="stSidebar"] [data-testid="stExpander"] {
-    border: 1px solid var(--rg-line) !important;
-    border-radius: 12px !important;
-    background: var(--rg-surface) !important;
-    overflow: hidden;
-    transition: border-color 160ms ease;
-}
-
-section[data-testid="stSidebar"] [data-testid="stExpander"]:hover {
-    border-color: var(--rg-line-strong) !important;
-}
-
-section[data-testid="stSidebar"] [data-testid="stExpander"] summary {
-    padding: 0.65rem 0.85rem !important;
-    font-weight: 600 !important;
-    font-size: 0.89rem !important;
-}
-
-section[data-testid="stSidebar"] [data-testid="stExpanderDetails"] {
-    padding: 0.25rem 0.85rem 0.85rem !important;
-}
-
-.rg-sb-eyebrow {
-    font-size: 0.70rem;
-    font-weight: 700;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--rg-muted);
-    margin: 0.55rem 0 0.1rem 0.15rem;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-}
-
-.rg-sb-eyebrow::after {
-    content: "";
-    flex: 1;
-    height: 1px;
-    background: var(--rg-line);
-}
-
-.rg-sb-brand {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 0.15rem 0 0.35rem;
-    border-bottom: 1px solid var(--rg-line);
-    margin-bottom: 0.25rem;
-}
-
-.rg-sb-brand-title {
-    font-size: 1.05rem;
-    font-weight: 700;
-    letter-spacing: -0.01em;
-}
-
-.rg-sb-brand-badge {
-    font-size: 0.70rem;
-    font-weight: 600;
-    padding: 2px 8px;
-    border-radius: 999px;
-    border: 1px solid var(--rg-accent-border);
-    background: var(--rg-accent-soft);
-    color: inherit;
-}
-
-.rg-layer-group {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin: 0.65rem 0 0.2rem;
-    padding-bottom: 0.22rem;
-    border-bottom: 1px solid var(--rg-line);
-    font-size: 0.76rem;
-    font-weight: 700;
-    letter-spacing: 0.03em;
-    color: var(--rg-muted);
-}
-
-.rg-layer-count {
-    font-family: var(--rg-mono);
-    font-size: 0.70rem;
-    font-weight: 600;
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: var(--rg-surface-strong);
-    color: inherit;
-}
-
-/* Tuck "ยังไม่มีข้อมูล" hints right beneath their checkbox */
-section[data-testid="stSidebar"] [data-testid="stCheckbox"] + div [data-testid="stCaptionContainer"],
-section[data-testid="stSidebar"] .rg-layer-req {
-    margin-top: -0.35rem;
-}
-
-[class*="st-key-rg_layer_opts_"] {
-    margin: 0.1rem 0 0.45rem 0.4rem;
-    padding: 0.55rem 0.7rem;
-    border-left: 2px solid var(--rg-accent);
-    border-radius: 0 8px 8px 0;
-    background: var(--rg-surface-strong);
-}
-
-/* ---- Cohesive Architectural Teal Buttons & Controls ---- */
-button[kind="primary"],
-button[data-testid="stBaseButton-primary"] {
-    background: var(--rg-accent) !important;
-    border: 1px solid var(--rg-accent) !important;
-    color: #ffffff !important;
-    border-radius: 9px !important;
-    font-weight: 600 !important;
-    transition: background 150ms ease, transform 120ms ease, box-shadow 150ms ease !important;
-}
-
-button[kind="primary"]:hover:not(:disabled),
-button[data-testid="stBaseButton-primary"]:hover:not(:disabled) {
-    background: var(--rg-accent-hover) !important;
-    border-color: var(--rg-accent-hover) !important;
-    box-shadow: 0 3px 10px color-mix(in srgb, #1f7a70 28%, transparent) !important;
-}
-
-button[kind="secondary"],
-button[data-testid="stBaseButton-secondary"] {
-    border-radius: 9px !important;
-    border: 1px solid var(--rg-line-strong) !important;
-    font-weight: 500 !important;
-    transition: border-color 140ms ease, background 140ms ease !important;
-}
-
-button[kind="secondary"]:hover:not(:disabled),
-button[data-testid="stBaseButton-secondary"]:hover:not(:disabled) {
-    border-color: var(--rg-accent-border) !important;
-    background: var(--rg-accent-soft) !important;
-}
-
-div[data-testid="stHorizontalBlock"] button {
-    padding: 0.25rem 0.55rem !important;
-    min-height: 2.25rem;
-}
-
-/* Multiselect chips & checkboxes: calm architectural teal instead of default red */
-[data-testid="stMultiSelectTagsContainer"] span[data-tag],
-span[data-baseweb="tag"] {
-    background-color: var(--rg-accent) !important;
-    color: #ffffff !important;
-    border-radius: 6px !important;
-    font-weight: 500 !important;
-}
-
-[data-testid="stCheckbox"] label:has(input:checked) > div:first-of-type {
-    background-color: var(--rg-accent) !important;
-    border-color: var(--rg-accent) !important;
-}
-
-[data-testid="stSlider"] [role="slider"] {
-    background-color: var(--rg-accent) !important;
-    border-color: var(--rg-accent) !important;
-}
-
-[data-testid="stSlider"] [data-testid="stSliderThumbValue"] {
-    color: var(--rg-accent) !important;
-    font-family: var(--rg-mono) !important;
-    font-weight: 600 !important;
-}
-
-/* Compact requirement hints inside sidebar Layers panel */
-section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {
-    font-size: 0.75rem !important;
-    line-height: 1.38 !important;
-}
-
-/* ---- Main Canvas Masthead & Live Pipeline Stepper ---- */
-.rg-masthead {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px 20px;
-    padding: 0.15rem 0 0.8rem;
-    border-bottom: 1px solid var(--rg-line);
-    margin-bottom: 0.72rem;
-}
-
-@media (min-width: 1120px) {
-    .rg-masthead {
-        flex-wrap: nowrap;
-    }
-}
-
-.rg-masthead-title {
-    margin: 0;
-    font-size: clamp(1.30rem, 1.9vw, 1.62rem);
-    font-weight: 700;
-    letter-spacing: -0.022em;
-    line-height: 1.2;
-}
-
-.rg-masthead-sub {
-    margin: 0.22rem 0 0;
-    font-size: 0.79rem;
-    color: var(--rg-muted);
-    line-height: 1.42;
-}
-
-.rg-masthead-pills {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 6px;
-    flex-shrink: 0;
-}
-
-.rg-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 10px;
-    border-radius: 999px;
-    border: 1px solid var(--rg-line);
-    background: var(--rg-surface);
-    font-size: 0.75rem;
-    font-weight: 500;
-    line-height: 1.3;
-    white-space: nowrap;
-}
-
-.rg-pill-accent {
-    border-color: var(--rg-accent-border);
-    background: var(--rg-accent-soft);
-    font-weight: 600;
-}
-
-.rg-pill-mono {
-    font-family: var(--rg-mono);
-    font-size: 0.72rem;
-}
-
-.rg-stepper {
-    display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    gap: 8px;
-    margin: 0 0 0.65rem;
-}
-
-@media (max-width: 960px) {
-    .rg-stepper {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-}
-
-.rg-step {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    padding: 8px 11px;
-    border-radius: 10px;
-    border: 1px solid var(--rg-line);
-    background: var(--rg-surface);
-    min-width: 0;
-    transition: border-color 160ms ease, background 160ms ease;
-}
-
-.rg-step.is-done {
-    border-color: var(--rg-accent-border);
-    background: var(--rg-accent-soft);
-}
-
-.rg-step-num {
-    width: 24px;
-    height: 24px;
-    flex: 0 0 24px;
-    border-radius: 7px;
-    display: grid;
-    place-items: center;
-    font-size: 0.74rem;
-    font-weight: 700;
-    font-family: var(--rg-mono);
-    border: 1px solid var(--rg-line-strong);
-    background: var(--rg-surface-strong);
-    color: var(--rg-muted);
-}
-
-.rg-step.is-done .rg-step-num {
-    background: var(--rg-accent);
-    border-color: var(--rg-accent);
-    color: #ffffff;
-}
-
-.rg-step-body {
-    min-width: 0;
-    overflow: hidden;
-}
-
-.rg-step-title {
-    font-size: 0.78rem;
-    font-weight: 600;
-    line-height: 1.25;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-}
-
-.rg-step-meta {
-    font-size: 0.71rem;
-    color: var(--rg-muted);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    font-variant-numeric: tabular-nums;
-}
-
-/* ---- Elevated KPI Metric Cards ---- */
-[data-testid="stMetric"] {
-    background: var(--rg-surface);
-    border: 1px solid var(--rg-line);
-    border-radius: 12px;
-    padding: 13px 15px 12px;
-    transition: border-color 160ms ease, transform 160ms ease;
-}
-
-[data-testid="stMetric"]:hover {
-    border-color: var(--rg-accent-border);
-}
-
-[data-testid="stMetricLabel"] p {
-    font-size: 0.78rem !important;
-    font-weight: 600 !important;
-    color: var(--rg-muted) !important;
-    letter-spacing: 0.01em;
-}
-
-[data-testid="stMetricValue"] {
-    font-size: 1.42rem !important;
-    font-weight: 700 !important;
-    font-variant-numeric: tabular-nums !important;
-    letter-spacing: -0.02em !important;
-    line-height: 1.25 !important;
-}
-
-[data-testid="stMetricDelta"] {
-    font-size: 0.74rem !important;
-    font-variant-numeric: tabular-nums !important;
-}
-
-/* Hide directional arrow icon on neutral top KPI status subtitles */
-.st-key-rg_kpi_strip [data-testid="stMetricDelta"] svg {
-    display: none !important;
-}
-
-.st-key-rg_kpi_strip [data-testid="stMetricDelta"] {
-    padding-left: 0 !important;
-    gap: 0 !important;
-}
-
-/* ---- Map Context Strip & Precision Map Frame ---- */
-.st-key-rg_map_frame {
-    gap: 0 !important;
-    margin-top: 0.35rem;
-}
-
-.st-key-rg_map_frame > [data-testid="stElementContainer"] {
-    margin-bottom: 0 !important;
-}
-
-.rg-map-bar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px 14px;
-    padding: 8px 13px;
-    border-radius: 12px 12px 0 0;
-    border: 1px solid var(--rg-line-strong);
-    border-bottom: none;
-    background: var(--rg-surface);
-    font-size: 0.77rem;
-}
-
-.rg-map-bar-left {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-}
-
-.rg-map-bar-right {
-    color: var(--rg-muted);
-    font-size: 0.74rem;
-    white-space: nowrap;
-}
-
-.rg-layer-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 2px 8px;
-    border-radius: 999px;
-    border: 1px solid var(--rg-line);
-    background: var(--rg-surface-strong);
-    font-size: 0.72rem;
-    font-weight: 600;
-}
-
-.rg-layer-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    display: inline-block;
-}
-
-.st-key-rg_map_frame iframe {
-    border: 1px solid var(--rg-line-strong) !important;
-    border-radius: 0 0 14px 14px !important;
-    box-shadow: 0 8px 24px color-mix(in srgb, currentColor 6%, transparent);
-    display: block;
-}
-
-/* ---- Segmented Control Navigation for Analytics Views (Streamlit 1.50–1.67+) ---- */
-.st-key-rg_view_nav,
-.st-key-rg_ss_subnav {
-    margin-top: 0.65rem;
-}
-
-.st-key-rg_view_nav [data-testid="stRadio"] div[role="radiogroup"],
-.st-key-rg_ss_subnav [data-testid="stRadio"] div[role="radiogroup"] {
-    display: flex !important;
-    flex-wrap: wrap !important;
-    align-items: center !important;
-    gap: 4px !important;
-    padding: 4px !important;
-    border-radius: 12px !important;
-    border: 1px solid var(--rg-line) !important;
-    background: var(--rg-surface) !important;
-    width: 100% !important;
-}
-
-.st-key-rg_ss_subnav [data-testid="stRadio"] div[role="radiogroup"] {
-    display: inline-flex !important;
-    width: auto !important;
-}
-
-.st-key-rg_view_nav label[data-testid="stRadioOption"],
-.st-key-rg_ss_subnav label[data-testid="stRadioOption"],
-.st-key-rg_view_nav label[data-baseweb="radio"],
-.st-key-rg_ss_subnav label[data-baseweb="radio"] {
-    margin: 0 !important;
-    padding: 6px 11px !important;
-    border-radius: 8px !important;
-    border: 1px solid transparent !important;
-    cursor: pointer !important;
-    gap: 0 !important;
-    transition: background 140ms ease, border-color 140ms ease, color 140ms ease !important;
-}
-
-/* Hide default circular radio dots inside segmented tab bars */
-.st-key-rg_view_nav label[data-testid="stRadioOption"] > div > div:not([data-testid="stMarkdownContainer"]),
-.st-key-rg_ss_subnav label[data-testid="stRadioOption"] > div > div:not([data-testid="stMarkdownContainer"]),
-.st-key-rg_view_nav label[data-baseweb="radio"] > div:first-child,
-.st-key-rg_ss_subnav label[data-baseweb="radio"] > div:first-child {
-    display: none !important;
-}
-
-.st-key-rg_view_nav label[data-testid="stRadioOption"]:hover,
-.st-key-rg_ss_subnav label[data-testid="stRadioOption"]:hover,
-.st-key-rg_view_nav label[data-baseweb="radio"]:hover,
-.st-key-rg_ss_subnav label[data-baseweb="radio"]:hover {
-    background: var(--rg-surface-strong) !important;
-}
-
-.st-key-rg_view_nav label[data-testid="stRadioOption"][data-selected="true"],
-.st-key-rg_ss_subnav label[data-testid="stRadioOption"][data-selected="true"],
-.st-key-rg_view_nav label[data-testid="stRadioOption"]:has(input:checked),
-.st-key-rg_ss_subnav label[data-testid="stRadioOption"]:has(input:checked),
-.st-key-rg_view_nav label[data-baseweb="radio"]:has(input:checked),
-.st-key-rg_ss_subnav label[data-baseweb="radio"]:has(input:checked) {
-    background: var(--rg-accent-soft) !important;
-    border-color: var(--rg-accent-border) !important;
-}
-
-.st-key-rg_view_nav label[data-testid="stRadioOption"][data-selected="true"] p,
-.st-key-rg_ss_subnav label[data-testid="stRadioOption"][data-selected="true"] p,
-.st-key-rg_view_nav label[data-testid="stRadioOption"]:has(input:checked) p,
-.st-key-rg_ss_subnav label[data-testid="stRadioOption"]:has(input:checked) p,
-.st-key-rg_view_nav label[data-baseweb="radio"]:has(input:checked) p,
-.st-key-rg_ss_subnav label[data-baseweb="radio"]:has(input:checked) p {
-    font-weight: 700 !important;
-}
-
-.st-key-rg_view_nav label[data-testid="stRadioOption"] p,
-.st-key-rg_ss_subnav label[data-testid="stRadioOption"] p,
-.st-key-rg_view_nav label[data-baseweb="radio"] p,
-.st-key-rg_ss_subnav label[data-baseweb="radio"] p {
-    font-size: 0.815rem !important;
-    white-space: nowrap !important;
-    margin: 0 !important;
-}
-
-/* ---- Analytics Studio Container ---- */
-.st-key-rg_analytics_card {
-    border: 1px solid var(--rg-line);
-    border-radius: 14px;
-    padding: 1.05rem 1.25rem 1.2rem;
-    background: var(--rg-surface);
-    margin-top: 0.35rem;
-}
-
-.rg-view-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px 16px;
-    padding-bottom: 0.75rem;
-    margin-bottom: 0.85rem;
-    border-bottom: 1px solid var(--rg-line);
-}
-
-.rg-view-title {
-    margin: 0;
-    font-size: 1.02rem;
-    font-weight: 700;
-    letter-spacing: -0.01em;
-}
-
-.rg-view-desc {
-    margin: 0.14rem 0 0;
-    font-size: 0.80rem;
-    color: var(--rg-muted);
-}
-
-/* Dataframes & Callouts */
-[data-testid="stDataFrame"],
-[data-testid="stDataEditor"] {
-    border-radius: 10px;
-    overflow: hidden;
-}
-
-[data-testid="stAlert"] {
-    border-radius: 10px !important;
-}
+background:var(--rg-hover)}
 </style>"""
 PANEL_GROUPS: Tuple[str, ...] = ("โครงข่ายถนน", "Rent Gradient", "Automated Anchor", "บริบท & overlay")
 
@@ -6656,7 +5700,7 @@ class Layer:
     panel_rank: int = 50                             # lower = higher inside its group in the layers panel
 
 
-def lru_get(store: Any, key: Any, source: Any, build: Callable[[], Any], limit: int = 16) -> Any:
+def lru_get(store: Any, key: Any, source: Any, build: Callable[[], Any], limit: int = 8) -> Any:
     """Per-session LRU for display payloads. An entry is reused only for the *same* ``source`` object.
 
     The entry keeps a reference to ``source`` so its ``id()`` cannot be recycled while the entry lives.
@@ -6692,21 +5736,16 @@ def line_rows(features: Sequence[Dict[str, Any]], color_key: str, weight_key: st
               value_keys: Sequence[str] = ()) -> List[list]:
     """GeoJSON LineString features → ``[color, weight, tooltip values | 0, [lat, lon, lat, lon, …]]`` rows."""
     rows: List[list] = []
-    dec = COORD_DECIMALS
-    has_vals = bool(value_keys)
     for feature in features:
         geometry, props = feature["geometry"], feature["properties"]
-        parts = geometry["coordinates"] if geometry["type"] == "MultiLineString" else (geometry["coordinates"],)
-        values: Any = [_short(props.get(k)) for k in value_keys] if has_vals else 0
-        color = props[color_key]
-        weight = round(float(props[weight_key]), 2)
+        parts = geometry["coordinates"] if geometry["type"] == "MultiLineString" else [geometry["coordinates"]]
+        values: Any = [_short(props.get(k)) for k in value_keys] if value_keys else 0
         for part in parts:
             flat: List[float] = []
-            append = flat.append
             for lon, lat in part:
-                append(round(lat, dec))
-                append(round(lon, dec))
-            rows.append([color, weight, values, flat])
+                flat.append(round(lat, COORD_DECIMALS))
+                flat.append(round(lon, COORD_DECIMALS))
+            rows.append([props[color_key], round(float(props[weight_key]), 2), values, flat])
     return rows
 
 
@@ -6714,94 +5753,30 @@ def point_rows(features: Sequence[Dict[str, Any]], fill_key: str, radius: Any, v
                stroke_key: Optional[str] = None, stroke: str = "#000000") -> List[list]:
     """GeoJSON Point features → ``[fill, stroke, radius, tooltip values | 0, lat, lon]`` rows."""
     rows: List[list] = []
-    dec = COORD_DECIMALS
-    has_vals = bool(value_keys)
-    rad_is_key = isinstance(radius, str)
     for feature in features:
         props = feature["properties"]
         try:
             lon, lat = feature["geometry"]["coordinates"]
         except (KeyError, TypeError, ValueError):
             continue
-        r = props[radius] if rad_is_key else radius
-        values: Any = [_short(props.get(k)) for k in value_keys] if has_vals else 0
+        r = props[radius] if isinstance(radius, str) else radius
+        values: Any = [_short(props.get(k)) for k in value_keys] if value_keys else 0
         rows.append([props[fill_key], props[stroke_key] if stroke_key else stroke, round(float(r), 2), values,
-                     round(lat, dec), round(lon, dec)])
+                     round(lat, COORD_DECIMALS), round(lon, COORD_DECIMALS)])
     return rows
 
 
-class _RawElement(Element):
-    """Branca Element that emits raw HTML/JS verbatim without Jinja2 Template parsing.
-
-    Avoids compiling megabyte-scale JSON payloads through Jinja2 on every map render
-    and prevents TemplateSyntaxError if OSM road names contain ``{{`` or ``{%``.
-    """
-
-    def __init__(self, content: str):
-        super().__init__(template=None)
-        self._raw = content
-
-    def render(self, **kwargs: Any) -> str:
-        return self._raw
-
-
-class _FastTemplateModule:
-    """Drop-in replacement for Jinja2 ``Template.module`` exposing ``script`` / ``html`` / ``header`` callables."""
-
-    __slots__ = ("script", "html", "header")
-
-    def __init__(
-        self,
-        script: Optional[Callable[..., str]] = None,
-        html: Optional[Callable[..., str]] = None,
-        header: Optional[Callable[..., str]] = None,
-    ):
-        if script is not None:
-            self.script = script
-        if html is not None:
-            self.html = html
-        if header is not None:
-            self.header = header
-
-
-class _FastTemplate:
-    """Zero-Jinja2 template adapter compatible with both ``folium`` and ``streamlit-folium``.
-
-    ``streamlit_folium._generate_leaflet_string()`` bypasses ``Element.render()`` and invokes
-    ``element._template.module.script(element)`` directly on every child of the map; providing
-    this lightweight Python callable keeps all custom layers working inside ``st_folium`` with
-    zero Jinja2 parsing overhead and full immunity to ``{{`` / ``{%`` in OSM road names.
-    """
-
-    __slots__ = ("module",)
-
-    def __init__(
-        self,
-        script: Optional[Callable[..., str]] = None,
-        html: Optional[Callable[..., str]] = None,
-        header: Optional[Callable[..., str]] = None,
-    ):
-        self.module = _FastTemplateModule(script=script, html=html, header=header)
-
-    def render(self, this: Any = None, kwargs: Optional[Dict[str, Any]] = None) -> str:
-        fn = getattr(self.module, "script", None) or getattr(self.module, "html", None)
-        if fn is None:
-            return ""
-        return fn(this, kwargs) if kwargs is not None else fn(this)
-
-
-def _tooltip_js_block(heads_json: str) -> str:
-    return (
-        f"\n            var heads = {heads_json};\n"
-        "            var tip = {sticky: true, opacity: 0.95};\n"
-        "            var tipHtml = function (layer) {\n"
-        "                var h = '<table class=\"rgtip\">';\n"
-        "                for (var k = 0; k < heads.length; k++) {\n"
-        "                    h += '<tr><th>' + heads[k] + '</th><td>' + layer._vals[k] + '</td></tr>';\n"
-        "                }\n"
-        "                return h + '</table>';\n"
-        "            };\n"
-    )
+_TOOLTIP_JS = """
+            var heads = {{ this.heads_json }};
+            var tip = {sticky: true, opacity: 0.95};
+            var tipHtml = function (layer) {
+                var h = '<table class="rgtip">';
+                for (var k = 0; k < heads.length; k++) {
+                    h += '<tr><th>' + heads[k] + '</th><td>' + layer._vals[k] + '</td></tr>';
+                }
+                return h + '</table>';
+            };
+"""
 
 
 class CompactLines(MacroElement):
@@ -6812,7 +5787,23 @@ class CompactLines(MacroElement):
     Leaflet builds the lines. Add it to a ``FeatureGroup`` — the group owns the LayerControl entry.
     """
 
-    _template = _FastTemplate(script=lambda this, _kwargs=None: this._build_script())
+    _template = Template("""
+        {% macro script(this, kwargs) %}
+        (function (group, rows, opacity, hover) {""" + _TOOLTIP_JS + """
+            for (var i = 0; i < rows.length; i++) {
+                var r = rows[i], flat = r[3], pts = new Array(flat.length >> 1);
+                for (var j = 0; j < pts.length; j++) { pts[j] = [flat[2 * j], flat[2 * j + 1]]; }
+                var line = L.polyline(pts, {color: r[0], weight: r[1], opacity: opacity, lineCap: "round", lineJoin: "round"});
+                if (r[2]) { line._vals = r[2]; line.bindTooltip(tipHtml, tip); }
+                group.addLayer(line);
+            }
+            if (hover) {
+                group.on("mouseover", function (e) { var l = e.layer; l._w0 = l.options.weight; l.setStyle({weight: l._w0 + 3, opacity: 1}); });
+                group.on("mouseout", function (e) { var l = e.layer; l.setStyle({weight: l._w0, opacity: opacity}); });
+            }
+        })({{ this._parent.get_name() }}, {{ this.rows_json }}, {{ this.opacity }}, {{ this.hover_js }});
+        {% endmacro %}
+        """)
 
     def __init__(self, rows_json: str, heads: Sequence[str] = (), opacity: float = 0.8, hover: bool = False):
         super().__init__()
@@ -6821,37 +5812,23 @@ class CompactLines(MacroElement):
         self.heads_json = _json_js(list(heads))
         self.opacity = float(opacity)
         self.hover_js = "true" if hover else "false"
-        self._template = CompactLines._template
-
-    def _build_script(self) -> str:
-        return (
-            "(function (group, rows, opacity, hover) {"
-            + _tooltip_js_block(self.heads_json)
-            + '            for (var i = 0; i < rows.length; i++) {\n'
-            '                var r = rows[i], flat = r[3], pts = new Array(flat.length >> 1);\n'
-            '                for (var j = 0; j < pts.length; j++) { pts[j] = [flat[2 * j], flat[2 * j + 1]]; }\n'
-            '                var line = L.polyline(pts, {color: r[0], weight: r[1], opacity: opacity, lineCap: "round", lineJoin: "round"});\n'
-            '                if (r[2]) { line._vals = r[2]; line.bindTooltip(tipHtml, tip); }\n'
-            '                group.addLayer(line);\n'
-            '            }\n'
-            '            if (hover) {\n'
-            '                group.on("mouseover", function (e) { var l = e.layer; l._w0 = l.options.weight; l.setStyle({weight: l._w0 + 3, opacity: 1}); });\n'
-            '                group.on("mouseout", function (e) { var l = e.layer; l.setStyle({weight: l._w0, opacity: opacity}); });\n'
-            '            }\n'
-            f'        }})({self._parent.get_name()}, {self.rows_json}, {self.opacity}, {self.hover_js});'
-        )
-
-    def render(self, **kwargs: Any) -> None:
-        figure = self.get_root()
-        figure.script.add_child(_RawElement(self._build_script()), name=self.get_name())
-        for element in self._children.values():
-            element.render(**kwargs)
 
 
 class CompactPoints(MacroElement):
     """Circle markers from one compact JSON array (see :class:`CompactLines`)."""
 
-    _template = _FastTemplate(script=lambda this, _kwargs=None: this._build_script())
+    _template = Template("""
+        {% macro script(this, kwargs) %}
+        (function (group, rows, weight, fillOpacity, radiusScale, fill, stroke) {""" + _TOOLTIP_JS + """
+            for (var i = 0; i < rows.length; i++) {
+                var r = rows[i];
+                var dot = L.circleMarker([r[4], r[5]], {radius: r[2] * radiusScale, fillColor: fill || r[0], color: stroke || r[1], weight: weight, fillOpacity: fillOpacity});
+                if (r[3]) { dot._vals = r[3]; dot.bindTooltip(tipHtml, tip); }
+                group.addLayer(dot);
+            }
+        })({{ this._parent.get_name() }}, {{ this.rows_json }}, {{ this.weight }}, {{ this.fill_opacity }}, {{ this.radius_scale }}, {{ this.fill_json }}, {{ this.stroke_json }});
+        {% endmacro %}
+        """)
 
     def __init__(self, rows_json: str, heads: Sequence[str] = (), weight: float = 1.0, fill_opacity: float = 0.9,
                  radius_scale: float = 1.0, fill: Optional[str] = None, stroke: Optional[str] = None):
@@ -6865,74 +5842,6 @@ class CompactPoints(MacroElement):
         # one colour for every dot instead of each row's own (None = the row's colour)
         self.fill_json = _json_js(fill)
         self.stroke_json = _json_js(stroke)
-        self._template = CompactPoints._template
-
-    def _build_script(self) -> str:
-        return (
-            "(function (group, rows, weight, fillOpacity, radiusScale, fill, stroke) {"
-            + _tooltip_js_block(self.heads_json)
-            + '            for (var i = 0; i < rows.length; i++) {\n'
-            '                var r = rows[i];\n'
-            '                var dot = L.circleMarker([r[4], r[5]], {radius: r[2] * radiusScale, fillColor: fill || r[0], color: stroke || r[1], weight: weight, fillOpacity: fillOpacity});\n'
-            '                if (r[3]) { dot._vals = r[3]; dot.bindTooltip(tipHtml, tip); }\n'
-            '                group.addLayer(dot);\n'
-            '            }\n'
-            f'        }})({self._parent.get_name()}, {self.rows_json}, {self.weight}, {self.fill_opacity}, {self.radius_scale}, {self.fill_json}, {self.stroke_json});'
-        )
-
-    def render(self, **kwargs: Any) -> None:
-        figure = self.get_root()
-        figure.script.add_child(_RawElement(self._build_script()), name=self.get_name())
-        for element in self._children.values():
-            element.render(**kwargs)
-
-
-class _CompactRailway(MacroElement):
-    """Render thousands of railway KML features as 2 Canvas multi-geometries without Jinja2 parsing."""
-
-    _template = _FastTemplate(script=lambda this, _kwargs=None: this._build_script())
-
-    def __init__(self, lines_json: str, polys_json: str, opacity: float, tooltip: str):
-        super().__init__()
-        self._name = "CompactRailway"
-        self.lines_json = lines_json
-        self.polys_json = polys_json
-        self.opacity = float(opacity)
-        self.tooltip_json = _json_js(tooltip)
-        self._template = _CompactRailway._template
-
-    def _build_script(self) -> str:
-        return (
-            "(function (group, lines, polys, opacity, tipText) {\n"
-            "            var unpack = function (arr) {\n"
-            "                var out = new Array(arr.length);\n"
-            "                for (var i = 0; i < arr.length; i++) {\n"
-            "                    var f = arr[i], pts = new Array(f.length >> 1);\n"
-            "                    for (var j = 0; j < pts.length; j++) { pts[j] = [f[2 * j], f[2 * j + 1]]; }\n"
-            "                    out[i] = pts;\n"
-            "                }\n"
-            "                return out;\n"
-            "            };\n"
-            '            var opts = {color: "#E63946", weight: 4, opacity: opacity, dashArray: "8, 4", fillOpacity: 0};\n'
-            "            var tip = {sticky: true};\n"
-            "            if (lines.length) {\n"
-            "                var l = L.polyline(unpack(lines), opts);\n"
-            "                l.bindTooltip(tipText, tip);\n"
-            "                group.addLayer(l);\n"
-            "            }\n"
-            "            if (polys.length) {\n"
-            "                var p = L.polygon(unpack(polys), opts);\n"
-            "                p.bindTooltip(tipText, tip);\n"
-            "                group.addLayer(p);\n"
-            "            }\n"
-            f"        }})({self._parent.get_name()}, {self.lines_json}, {self.polys_json}, {self.opacity}, {self.tooltip_json});"
-        )
-
-    def render(self, **kwargs: Any) -> None:
-        figure = self.get_root()
-        figure.script.add_child(_RawElement(self._build_script()), name=self.get_name())
-        for element in self._children.values():
-            element.render(**kwargs)
 
 
 class ViewMemory(MacroElement):
@@ -6942,36 +5851,28 @@ class ViewMemory(MacroElement):
     view is ignored, so adding a pin or finding an anchor still re-centres exactly as before.
     """
 
-    _template = _FastTemplate(script=lambda this, _kwargs=None: this._build_script())
+    _template = Template("""
+        {% macro script(this, kwargs) %}
+        (function (map) {
+            try {
+                var key = "rgv2_view", token = {{ this.token_json }};
+                var saved = JSON.parse(window.sessionStorage.getItem(key) || "null");
+                if (saved && saved.token === token) { map.setView(saved.center, saved.zoom, {animate: false}); }
+                map.on("moveend", function () {
+                    try {
+                        var c = map.getCenter();
+                        window.sessionStorage.setItem(key, JSON.stringify({token: token, center: [c.lat, c.lng], zoom: map.getZoom()}));
+                    } catch (e) {}
+                });
+            } catch (e) {}
+        })({{ this._parent.get_name() }});
+        {% endmacro %}
+        """)
 
     def __init__(self, token: str):
         super().__init__()
         self._name = "ViewMemory"
         self.token_json = _json_js(token)
-        self._template = ViewMemory._template
-
-    def _build_script(self) -> str:
-        return (
-            "(function (map) {\n"
-            "            try {\n"
-            f'                var key = "rgv2_view", token = {self.token_json};\n'
-            '                var saved = JSON.parse(window.sessionStorage.getItem(key) || "null");\n'
-            "                if (saved && saved.token === token) { map.setView(saved.center, saved.zoom, {animate: false}); }\n"
-            '                map.on("moveend", function () {\n'
-            "                    try {\n"
-            "                        var c = map.getCenter();\n"
-            "                        window.sessionStorage.setItem(key, JSON.stringify({token: token, center: [c.lat, c.lng], zoom: map.getZoom()}));\n"
-            "                    } catch (e) {}\n"
-            "                });\n"
-            "            } catch (e) {}\n"
-            f"        }})({self._parent.get_name()});"
-        )
-
-    def render(self, **kwargs: Any) -> None:
-        figure = self.get_root()
-        figure.script.add_child(_RawElement(self._build_script()), name=self.get_name())
-        for element in self._children.values():
-            element.render(**kwargs)
 
 
 class LayerToggleAll(MacroElement):
@@ -6982,75 +5883,60 @@ class LayerToggleAll(MacroElement):
     what the map shows — the sidebar checkboxes stay as they are.
     """
 
-    _template = _FastTemplate(script=lambda this, _kwargs=None: this._build_script())
+    _template = Template("""
+        {% macro script(this, kwargs) %}
+        (function (map) {
+            setTimeout(function () {            // after the whole map script: the layer control exists by then
+                var list = map.getContainer().querySelector(".leaflet-control-layers-list");
+                var boxes = function () {
+                    return list.querySelectorAll(".leaflet-control-layers-overlays input[type=checkbox]");
+                };
+                if (!list || list.querySelector(".rg-layer-all") || !boxes().length) { return; }
+                var row = document.createElement("div");
+                row.className = "rg-layer-all";
+                [["ปิดทั้งหมด", false], ["เปิดทั้งหมด", true]].forEach(function (b) {
+                    var button = document.createElement("button");
+                    button.type = "button";
+                    button.textContent = b[0];
+                    button.addEventListener("click", function () {
+                        boxes().forEach(function (box) { if (box.checked !== b[1]) { box.click(); } });
+                    });
+                    row.appendChild(button);
+                });
+                list.insertBefore(row, list.firstChild);
+            }, 0);
+        })({{ this._parent.get_name() }});
+        {% endmacro %}
+        """)
 
     def __init__(self):
         super().__init__()
         self._name = "LayerToggleAll"
-        self._template = LayerToggleAll._template
-
-    def _build_script(self) -> str:
-        return (
-            "(function (map) {\n"
-            "            setTimeout(function () {            // after the whole map script: the layer control exists by then\n"
-            '                var list = map.getContainer().querySelector(".leaflet-control-layers-list");\n'
-            "                var boxes = function () {\n"
-            '                    return list.querySelectorAll(".leaflet-control-layers-overlays input[type=checkbox]");\n'
-            "                };\n"
-            '                if (!list || list.querySelector(".rg-layer-all") || !boxes().length) { return; }\n'
-            '                var row = document.createElement("div");\n'
-            '                row.className = "rg-layer-all";\n'
-            '                [["ปิดทั้งหมด", false], ["เปิดทั้งหมด", true]].forEach(function (b) {\n'
-            '                    var button = document.createElement("button");\n'
-            '                    button.type = "button";\n'
-            "                    button.textContent = b[0];\n"
-            '                    button.addEventListener("click", function () {\n'
-            "                        boxes().forEach(function (box) { if (box.checked !== b[1]) { box.click(); } });\n"
-            "                    });\n"
-            "                    row.appendChild(button);\n"
-            "                });\n"
-            "                list.insertBefore(row, list.firstChild);\n"
-            "            }, 0);\n"
-            f"        }})({self._parent.get_name()});"
-        )
-
-    def render(self, **kwargs: Any) -> None:
-        figure = self.get_root()
-        figure.script.add_child(_RawElement(self._build_script()), name=self.get_name())
-        for element in self._children.values():
-            element.render(**kwargs)
 
 
 class LegendBox(MacroElement):
     """One fixed box (bottom-left) holding the legend sections of every layer that is on."""
 
-    _template = _FastTemplate(html=lambda this, _kwargs=None: this.box_html)
+    _template = Template("{% macro html(this, kwargs) %}{{ this.box_html }}{% endmacro %}")
 
     def __init__(self, sections: Sequence[str]):
         super().__init__()
         self._name = "LegendBox"
         # layout here, colours in MAP_CHROME_CSS (.rg-legend) so the box follows white / black
         self.box_html = (
-            '<div class="rg-legend" style="position:fixed; bottom:52px; left:12px; z-index:9999; max-width:268px; '
-            'border-radius:10px; padding:10px 12px; font-size:12px; line-height:1.45; '
-            'font-family:\'IBM Plex Sans Thai\', system-ui, -apple-system, sans-serif;">'
-            + '<div class="rg-legend-sep"></div>'.join(sections)
+            '<div class="rg-legend" style="position:fixed; bottom:18px; left:12px; z-index:9999; max-width:250px; '
+            'border-radius:8px; padding:8px 10px; font-size:12px; line-height:1.45; '
+            'font-family:system-ui, -apple-system, sans-serif;">'
+            + '<div style="height:6px;"></div>'.join(sections)
             + "</div>"
         )
-        self._template = LegendBox._template
-
-    def render(self, **kwargs: Any) -> None:
-        figure = self.get_root()
-        figure.html.add_child(_RawElement(self.box_html), name=self.get_name())
-        for element in self._children.values():
-            element.render(**kwargs)
 
 
 def _legend_swatch_row(color_css: str, label: str, extra_style: str = "") -> str:
     """HTML แถวเดียวของ legend: สี่เหลี่ยมสี + ป้ายข้อความ."""
     return (
-        '<div style="display:flex; align-items:center; gap:7px; margin:2px 0;">'
-        f'<span style="display:inline-block; flex:0 0 13px; width:13px; height:13px; border-radius:3px; '
+        '<div style="display:flex; align-items:center; gap:6px; margin:1px 0;">'
+        f'<span style="display:inline-block; width:14px; height:14px; border-radius:3px; '
         f'background:{color_css}; {extra_style}"></span>'
         f'<span>{label}</span></div>'
     )
@@ -7231,74 +6117,23 @@ def draw_cbd_zone(ctx: Ctx) -> Any:
     )
 
 
-def _build_railway_compact(railway_geojson: Dict[str, Any]) -> Tuple[str, str]:
-    """Pack railway LineString/Polygon features into 5-dp flat lat/lon JSON arrays."""
-    lines: List[List[float]] = []
-    polys: List[List[float]] = []
-    dec = COORD_DECIMALS
-    for feat in railway_geojson.get("features") or ():
-        geom = feat.get("geometry") or {}
-        gtype = geom.get("type")
-        coords = geom.get("coordinates")
-        if not coords:
-            continue
-        if gtype == "LineString":
-            flat: List[float] = []
-            append = flat.append
-            for lon, lat in coords:
-                append(round(lat, dec))
-                append(round(lon, dec))
-            if len(flat) >= 4:
-                lines.append(flat)
-        elif gtype == "Polygon":
-            ring = coords[0] if coords else ()
-            flat = []
-            append = flat.append
-            for lon, lat in ring:
-                append(round(lat, dec))
-                append(round(lon, dec))
-            if len(flat) >= 6:
-                polys.append(flat)
-    return _json_js(lines), _json_js(polys)
-
-
-_ORIG_PARSE_KML = _parse_kml_to_geojson
-
-
-@st.cache_resource(show_spinner=False)
-def _railway_cached_bundle() -> Optional[Tuple[Dict[str, Any], str, str]]:
-    """Process-wide read-only cache of the bundled railway GeoJSON + compact Canvas payload."""
-    railway_geojson = _ORIG_PARSE_KML()
+def draw_railway(ctx: Ctx) -> Any:
+    railway_geojson = _parse_kml_to_geojson()
     if not (railway_geojson and railway_geojson.get("features")):
         return None
-    lines_json, polys_json = _build_railway_compact(railway_geojson)
-    return railway_geojson, lines_json, polys_json
-
-
-def draw_railway(ctx: Ctx) -> Any:
-    if _parse_kml_to_geojson is _ORIG_PARSE_KML:
-        bundle = _railway_cached_bundle()
-        if bundle is None:
-            return None
-        railway_geojson, lines_json, polys_json = bundle
-    else:
-        railway_geojson = _parse_kml_to_geojson()
-        if not (railway_geojson and railway_geojson.get("features")):
-            return None
-        lines_json, polys_json = _build_railway_compact(railway_geojson)
     opacity = float(ctx.show.get("railway_opacity", StateManager._DEFAULTS[StateManager.K_RAILWAY_OPACITY]))
-    style_fn = lambda _x, op=opacity: {
-        "color": "#E63946",
-        "weight": 4,
-        "opacity": op,
-        "dashArray": "8, 4",
-        "fillOpacity": 0,
-    }
-    group = folium.FeatureGroup(name="แนวรถไฟเชียงของ", show=True)
-    group.data = railway_geojson
-    group.style_function = style_fn
-    _CompactRailway(lines_json, polys_json, opacity, "แนวเวนคืนรถไฟเด่นชัย-เชียงราย-เชียงของ").add_to(group)
-    return group
+    return folium.GeoJson(
+        railway_geojson,
+        name="แนวรถไฟเชียงของ",
+        style_function=lambda _x: {
+            "color": "#E63946",
+            "weight": 4,
+            "opacity": opacity,
+            "dashArray": "8, 4",
+            "fillOpacity": 0,
+        },
+        tooltip="แนวเวนคืนรถไฟเด่นชัย-เชียงราย-เชียงของ",
+    )
 
 
 def draw_cbd_anchor(ctx: Ctx) -> Any:
@@ -7462,33 +6297,12 @@ def ss_display(show: Dict[str, Any], result: Any) -> Dict[str, Any]:
 
 def ss_line_rows(net: Any, columns: Dict[str, Any], mask: Any) -> List[list]:
     """Compact map rows of the masked segments (colour, weight, escaped tooltip values, flat lat/lon)."""
-    idx = np.flatnonzero(mask)
-    if len(idx) == 0:
-        return []
-    idx_list = idx.tolist()
-    seg_ll = net.seg_lonlat
-    parts = [seg_ll[s] for s in idx_list]
-    stacked = np.round(np.vstack(parts)[:, ::-1], COORD_DECIMALS).ravel().tolist()      # lon,lat → lat,lon
-    colors_col = columns["color"]
-    weights_col = columns["weight"]
-    labels_col = columns["label"]
-    scores_col = columns["score"]
-    values_col = columns["value"]
-    nc_col = columns["nc"]
-    c_list = colors_col[idx].tolist() if isinstance(colors_col, np.ndarray) else [colors_col[s] for s in idx_list]
-    w_list = weights_col[idx].tolist() if isinstance(weights_col, np.ndarray) else [float(weights_col[s]) for s in idx_list]
-    sc_list = scores_col[idx].tolist() if isinstance(scores_col, np.ndarray) else [float(scores_col[s]) for s in idx_list]
-    va_list = values_col[idx].tolist() if isinstance(values_col, np.ndarray) else [float(values_col[s]) for s in idx_list]
-    nc_list = nc_col[idx].tolist() if isinstance(nc_col, np.ndarray) else [int(nc_col[s]) for s in idx_list]
     rows: List[list] = []
-    pos = 0
-    for i, s in enumerate(idx_list):
-        n_vals = len(parts[i]) * 2
-        flat = stacked[pos:pos + n_vals]
-        pos += n_vals
-        rows.append([c_list[i], float(w_list[i]),
-                     [escape(str(labels_col[s])), _short(sc_list[i]),
-                      _short(va_list[i]), int(nc_list[i])], flat])
+    for s in np.flatnonzero(mask):
+        flat = np.round(net.seg_lonlat[s][:, ::-1], COORD_DECIMALS).ravel().tolist()      # lon,lat → lat,lon
+        rows.append([columns["color"][s], float(columns["weight"][s]),
+                     [escape(str(columns["label"][s])), _short(float(columns["score"][s])),
+                      _short(float(columns["value"][s])), int(columns["nc"][s])], flat])
     return rows
 
 
@@ -7526,10 +6340,9 @@ def draw_space_syntax(ctx: Ctx) -> Any:
         folium.Circle([meta["lat"], meta["lon"]], radius=meta["radius_m"], color="#8a8a8a", weight=1.5,
                       dash_array="6", fill=False, tooltip="ขอบเขตที่แสดงผล").add_to(group)
     for row in payload["top"]:
-        safe_label = escape(str(row["label"])).replace("{", "&#123;")
         folium.Marker(
             [row["lat"], row["lon"]],
-            tooltip=f"#{row['rank']} · คะแนน {row['score']:.1f} · {safe_label}",
+            tooltip=f"#{row['rank']} · คะแนน {row['score']:.1f} · {escape(str(row['label']))}",
             icon=folium.DivIcon(html=(
                 '<div style="width:22px;height:22px;line-height:20px;border-radius:50%;text-align:center;'
                 'background:#fff;color:#b00020;border:2px solid #b00020;font:700 11px system-ui;">'
@@ -7882,7 +6695,7 @@ def add_basemap(m: Any, name: str) -> None:
 
     style = MAP_STYLES[name]
     if style["tiles"] is None:
-        m.get_root().header.add_child(_RawElement(
+        m.get_root().header.add_child(folium.Element(
             "<style>.leaflet-container{background:#000 !important;}</style>"))
         return
     zoom = style.get("max_native_zoom")
@@ -7904,7 +6717,7 @@ def build_base_map(ctx: Ctx) -> Any:
     )
     add_basemap(m, ctx.show["map_style_name"])
     header = m.get_root().header
-    header.add_child(_RawElement(TOOLTIP_STYLE))
+    header.add_child(folium.Element(TOOLTIP_STYLE))
     # ---- เครื่องมือสำรวจทำเล ----
     Fullscreen(position="topleft").add_to(m)
     MeasureControl(
@@ -7919,57 +6732,8 @@ def build_base_map(ctx: Ctx) -> Any:
         num_digits=5,
         prefix="พิกัด:",
     ).add_to(m)
-    header.add_child(_RawElement(MAP_CHROME_CSS))
+    header.add_child(folium.Element(MAP_CHROME_CSS))
     return m
-
-
-_LAYER_CHIP_COLORS: Dict[str, str] = {
-    "travel_areas": "#2A9D8F",
-    "cbd_zone": "#FF8C00",
-    "space_syntax": "#E63946",
-    "road_scenario": "#ff2bd6",
-    "rent_rings": "#256abf",
-    "rent_heat": "#3987e5",
-    "betweenness": "#7b2cbf",
-    "closeness": "#8c96a0",
-    "golden": "#E0A800",
-    "top_node": "#F69730",
-    "cbd_anchor": "#184f95",
-    "railway": "#E63946",
-    "wms_cityplan": "#e07a5f",
-    "wms_dol": "#6c757d",
-    "wms_population": "#457b9d",
-    "traffic": "#2a9d8f",
-    "markers": "#D63E2A",
-}
-
-
-def _render_map_bar(ctx: Ctx, drawn: Sequence[Layer]) -> None:
-    """Compact cartographic toolbar directly above the map frame showing live layers and basemap."""
-    chips = []
-    for layer in drawn:
-        dot = _LAYER_CHIP_COLORS.get(layer.id, "#1f7a70")
-        name = layer.title
-        if layer.id == "space_syntax" and ctx.ss is not None:
-            d = ctx.ss.display
-            name = f"Space Syntax · {'NAIN' if d['measure'] == 'integration' else 'NACH'} · {radius_label_for(d['rkey'])}"
-        elif layer.id == "road_scenario" and ctx.scenario is not None:
-            mode_txt = "คะแนนหลังตัด" if scn_color_mode(ctx) == "score" else "Δ %"
-            name = f"ถนนตัดใหม่ · {mode_txt}"
-        chips.append(
-            f'<span class="rg-layer-chip"><span class="rg-layer-dot" style="background:{dot};"></span>'
-            f'{escape(name)}</span>'
-        )
-    if not chips:
-        chips.append('<span class="rg-layer-chip">ยังไม่มีชั้นข้อมูลที่แสดง — เริ่มที่ขั้นตอน ① หรือ Space Syntax</span>')
-    basemap = ctx.show.get("map_style_name", "")
-    short_base = basemap.split(" (")[0] if basemap else "Esri Light Gray"
-    st.html(
-        '<div class="rg-map-bar">'
-        f'<div class="rg-map-bar-left">{"".join(chips)}</div>'
-        f'<div class="rg-map-bar-right">พื้นหลัง: <b>{escape(short_base)}</b> · มุมขวาบน: ชั้นแผนที่ · ⛶ เต็มจอ</div>'
-        '</div>'
-    )
 
 
 def render_map(ctx: Ctx) -> None:
@@ -7988,15 +6752,13 @@ def render_map(ctx: Ctx) -> None:
     if legend is not None:
         m.get_root().add_child(legend)
     # returned_objects=[] → แผนที่ไม่ส่งอะไรกลับ: คลิก/เลื่อน/ซูมไม่ trigger Streamlit rerun ทั้งหน้า
-    with st.container(key="rg_map_frame"):
-        _render_map_bar(ctx, drawn)
-        st_folium(
-            m,
-            height=MAP_HEIGHT_PX,
-            use_container_width=True,
-            key="main_map",
-            returned_objects=[],
-        )
+    st_folium(
+        m,
+        height=MAP_HEIGHT_PX,
+        use_container_width=True,
+        key="main_map",
+        returned_objects=[],
+    )
     for warning in warnings:
         st.warning(f"⚠️ แสดงชั้นนี้ไม่ได้ — {warning}")
 
@@ -8004,9 +6766,8 @@ def render_map(ctx: Ctx) -> None:
 def _render_sidebar_config_section(locked: bool) -> None:
     """Config Import / Export expander."""
     with st.expander("💾 จัดการ Config (Export/Import)", expanded=False):
-        st.caption("บันทึกหรือนำเข้าโปรเจกต์ทั้งหมด (.zip) รวมหมุด ค่าตั้ง และแคชแผนที่")
         # สร้าง bundle เฉพาะเมื่อผู้ใช้กดปุ่ม — ไม่ zip cache ก้อนใหญ่ทุก rerun
-        if st.button("📦 เตรียม Bundle (.zip)", width="stretch", disabled=locked):
+        if st.button("📦 เตรียม Bundle (.zip)", use_container_width=True, disabled=locked):
             st.session_state["_bundle_bytes"] = export_bundle_zip()
         if st.session_state.get("_bundle_bytes"):
             st.download_button(
@@ -8014,16 +6775,16 @@ def _render_sidebar_config_section(locked: bool) -> None:
                 st.session_state["_bundle_bytes"],
                 "rent_gradient_bundle.zip",
                 "application/zip",
-                width="stretch",
+                use_container_width=True,
                 disabled=locked,
             )
 
         uploaded_bundle = st.file_uploader(
-            "อัปโหลดไฟล์ Bundle (.zip)",
+            "Upload Bundle (.zip)",
             type=["zip"],
             key="bundle_uploader",
         )
-        if uploaded_bundle and st.button("ยืนยันการโหลด Bundle", width="stretch", disabled=locked):
+        if uploaded_bundle and st.button("ยืนยันการโหลด Bundle", use_container_width=True, disabled=locked):
             bundle_result = import_bundle_zip(uploaded_bundle.read())
             if bundle_result["success"]:
                 mode = "config + cache" if bundle_result["cache_loaded"] else "config เท่านั้น"
@@ -8036,9 +6797,9 @@ def _render_sidebar_config_section(locked: bool) -> None:
                     st.error(err)
 
         st.markdown("---")
-        st.markdown("**📥 ชุดข้อมูลตัวอย่าง (GitHub)**")
+        st.markdown("##### Import Bundle from GitHub")
         st.caption("แหล่งข้อมูลคงที่: เชียงของ.zip")
-        if st.button("นำเข้า Bundle จาก GitHub", width="stretch", disabled=locked):
+        if st.button("นำเข้า Bundle จาก GitHub", use_container_width=True, disabled=locked):
             bundle_bytes, err = download_github_bundle()
             if err:
                 st.error(err)
@@ -8060,7 +6821,7 @@ def _render_sidebar_config_section(locked: bool) -> None:
 def _render_sidebar_marker_input(locked: bool) -> None:
     """Where an Active Marker is typed in ("Lat, Lng"). The map itself never adds one."""
     st.caption("📍 เพิ่ม Active Marker: กรอก Lat, Lng (ดูพิกัดเมาส์ที่มุมขวาล่างของแผนที่)")
-    c1, c2 = st.columns([0.72, 0.28])
+    c1, c2 = st.columns([0.7, 0.3])
     coords_input = c1.text_input(
         "Coords",
         placeholder="20.21, 100.40",
@@ -8068,7 +6829,7 @@ def _render_sidebar_marker_input(locked: bool) -> None:
         key="manual_coords",
         disabled=locked,
     )
-    if c2.button("เพิ่ม", width="stretch", disabled=locked):
+    if c2.button("เพิ่ม", use_container_width=True, disabled=locked):
         try:
             lat, lng = _parse_anchor_center_input(coords_input)
         except ValueError as exc:
@@ -8087,15 +6848,13 @@ def _marker_label_html(index: int, marker: Dict[str, Any], active: bool) -> str:
     no hue (black, pink …) disappears on either background. A switched-off pin is faded, struck through and hollow.
     """
     ring = "box-shadow:0 0 0 1px rgba(128,128,128,.55);"
-    dot_css = f"display:inline-block;width:.68em;height:.68em;border-radius:50%;margin-right:.42em;vertical-align:middle;{ring}"
+    dot_css = f"display:inline-block;width:.7em;height:.7em;border-radius:50%;margin-right:.4em;{ring}"
     coords = f"({marker['lat']:.4f}, {marker['lng']:.4f})"
     if active:
         dot = f"<span style='{dot_css}background:{HEX_COLORS[index % len(HEX_COLORS)]};'></span>"
-        return (f"{dot}<b>จุดที่ {index + 1}</b> "
-                f"<span style='font-size:.78em;opacity:.7;font-variant-numeric:tabular-nums'>{coords}</span>")
+        return f"{dot}<b>จุดที่ {index + 1}</b> <span style='font-size:.8em;opacity:.7'>{coords}</span>"
     return (f"<span style='opacity:.45;text-decoration:line-through'>"
-            f"<span style='{dot_css}'></span>จุดที่ {index + 1} "
-            f"<span style='font-size:.78em;font-variant-numeric:tabular-nums'>{coords}</span></span>")
+            f"<span style='{dot_css}'></span>จุดที่ {index + 1} <span style='font-size:.8em'>{coords}</span></span>")
 
 
 def _render_sidebar_marker_list(locked: bool) -> List[Tuple[int, Dict[str, Any]]]:
@@ -8104,19 +6863,20 @@ def _render_sidebar_marker_list(locked: bool) -> List[Tuple[int, Dict[str, Any]]
 
     # Delete last / Reset buttons
     c1, c2 = st.columns(2)
-    if c1.button("❌ ลบจุดล่าสุด", width="stretch", disabled=locked) and markers:
+    if c1.button("❌ ลบจุดล่าสุด", use_container_width=True, disabled=locked) and markers:
         StateManager.pop_last_marker()
         StateManager.clear_results(["isochrone", "intersection", "rent"])
         st.rerun()
-    if c2.button("🔄 รีเซ็ต", width="stretch", disabled=locked):
+    if c2.button("🔄 รีเซ็ต", use_container_width=True, disabled=locked):
         StateManager.reset()
         st.rerun()
 
     count_line = st.empty()                     # filled below, after the toggles of this run were applied
 
     if markers:
+        st.markdown("---")
         for i, m in enumerate(markers):
-            col1, col2, col3 = st.columns([0.12, 0.72, 0.16], vertical_alignment="center")
+            col1, col2, col3 = st.columns([0.15, 0.70, 0.15])
 
             prev_active = m.get("active", True)
             is_active = col1.checkbox(
@@ -8133,7 +6893,7 @@ def _render_sidebar_marker_list(locked: bool) -> List[Tuple[int, Dict[str, Any]]
 
             col2.markdown(_marker_label_html(i, m, is_active), unsafe_allow_html=True)
 
-            if col3.button("✕", key=f"del_btn_{i}", width="stretch", disabled=locked):
+            if col3.button("✕", key=f"del_btn_{i}", disabled=locked):
                 StateManager.remove_marker(i)
                 StateManager.clear_results(["isochrone", "intersection", "rent"])
                 st.rerun()
@@ -8149,8 +6909,8 @@ def _render_sidebar_network_panel(locked: bool) -> bool:
 
     Returns ``True`` if the user clicked **Run Network Analysis**.
     """
-    with st.expander("🕸️ ② วิเคราะห์โครงข่าย (Network Analysis)", expanded=False):
-        st.caption("วิเคราะห์ความสำคัญของถนน (OSMnx) เพื่อหา Integration Center และ Golden Spots")
+    with st.expander("🕸️ วิเคราะห์โครงข่าย (Network Analysis)", expanded=True):
+        st.caption("วิเคราะห์ความสำคัญของถนน (OSMnx)")
 
         can_analyze = StateManager.get_isochrone_data() is not None
         if can_analyze:
@@ -8158,10 +6918,49 @@ def _render_sidebar_network_panel(locked: bool) -> bool:
         else:
             st.warning("⚠️ **Scope:** กรุณาคำนวณ Isochrone ก่อน", icon="🛑")
 
+        # ---- Cache Management ----
+        cache_stats = get_cache_stats()
+        st.markdown("##### 💾 Cache Management")
+
+        if cache_stats["count"] > 0:
+            st.caption(
+                f"📊 **{cache_stats['count']} ไฟล์** "
+                f"({cache_stats['size_mb']:.1f} MB)"
+            )
+
+            if st.button(
+                "📤 Export Cache (.zip)",
+                use_container_width=True,
+                key="export_cache_btn",
+                disabled=locked,
+            ):
+                st.session_state["_cache_zip_bytes"] = export_cache_as_zip()
+            if st.session_state.get("_cache_zip_bytes"):
+                st.download_button(
+                    "⬇ Download Ready",
+                    data=st.session_state["_cache_zip_bytes"],
+                    file_name="osmnx_cache.zip",
+                    mime="application/zip",
+                    use_container_width=True,
+                )
+
+            if st.button(
+                "🗑️ ล้าง Cache",
+                use_container_width=True,
+                type="secondary",
+                disabled=locked,
+            ):
+                clear_disk_cache()
+                st.toast("ล้าง Cache สำเร็จ!", icon="✅")
+                st.rerun()
+        else:
+            st.caption("📊 **Cache ว่างเปล่า**")
+
+
+        st.markdown("---")
         do_network: bool = st.button(
             "🚀 Run Network Analysis",
-            type="primary",
-            width="stretch",
+            use_container_width=True,
             disabled=(not can_analyze) or locked,
         )
 
@@ -8187,7 +6986,7 @@ def _render_sidebar_network_panel(locked: bool) -> bool:
 
             if st.button(
                 "➕ เพิ่มจุดนี้ลงในรายการ",
-                width="stretch",
+                use_container_width=True,
                 type="secondary",
                 disabled=locked,
             ):
@@ -8215,7 +7014,7 @@ def _render_sidebar_network_panel(locked: bool) -> bool:
             best = golden_spots[0]
             if st.button(
                 "➕ เพิ่มจุดทำเลที่ดินทองอันดับ 1",
-                width="stretch",
+                use_container_width=True,
                 type="secondary",
                 disabled=locked,
             ):
@@ -8223,45 +7022,6 @@ def _render_sidebar_network_panel(locked: bool) -> bool:
                 StateManager.clear_results(["isochrone", "intersection", "rent"])
                 st.toast("เพิ่มทำเลที่ดินทองแล้ว! กรุณากดคำนวณใหม่", icon="💎")
                 st.rerun()
-
-        # ---- Cache Management (tucked cleanly below main action) ----
-        cache_stats = get_cache_stats()
-        st.markdown("---")
-        st.markdown("**💾 Cache Management**")
-
-        if cache_stats["count"] > 0:
-            st.caption(
-                f"📊 **{cache_stats['count']} ไฟล์** "
-                f"({cache_stats['size_mb']:.1f} MB)"
-            )
-
-            c_exp, c_clr = st.columns(2)
-            if c_exp.button(
-                "📤 Export Cache",
-                width="stretch",
-                key="export_cache_btn",
-                disabled=locked,
-            ):
-                st.session_state["_cache_zip_bytes"] = export_cache_as_zip()
-            if c_clr.button(
-                "🗑️ ล้าง Cache",
-                width="stretch",
-                type="secondary",
-                disabled=locked,
-            ):
-                clear_disk_cache()
-                st.toast("ล้าง Cache สำเร็จ!", icon="✅")
-                st.rerun()
-            if st.session_state.get("_cache_zip_bytes"):
-                st.download_button(
-                    "⬇ Download Ready",
-                    data=st.session_state["_cache_zip_bytes"],
-                    file_name="osmnx_cache.zip",
-                    mime="application/zip",
-                    width="stretch",
-                )
-        else:
-            st.caption("📊 **Cache ว่างเปล่า**")
 
         st.caption("เปิด/ปิดชั้น Betweenness · Nodes · Golden Spots ที่แผง ชั้นแผนที่")
 
@@ -8461,16 +7221,13 @@ def _evidence_summary(evidence: Dict[str, Any], composite: Optional[Dict[str, An
                 layer, _tile_bbox(int(floor(x / tile_m)), int(floor(y / tile_m)), tile_m), px)
             if image is not None:
                 column.image(_evidence_thumbnail(image), caption=f"{title} · ไทล์ {tile_m / 1000:g} กม.")
-        cache = st.session_state.setdefault("layer_cache", OrderedDict())
-        ev_json = lru_get(cache, ("ev-json", id(evidence)), evidence,
-                          lambda: json.dumps(evidence, ensure_ascii=False, indent=2))
-        st.download_button("ดาวน์โหลด Evidence JSON", ev_json,
+        st.download_button("ดาวน์โหลด Evidence JSON", json.dumps(evidence, ensure_ascii=False, indent=2),
                            "automated_cbd_evidence.json", "application/json")
 
 
 def _render_sidebar_anchor_panel(locked: bool) -> bool:
     """One button, one road download, both anchors (Composite + Closeness 100%)."""
-    with st.expander("🎯 ③ Automated CBD Anchor", expanded=False):
+    with st.expander("🎯 Automated CBD Anchor", expanded=True):
         st.caption("กำหนดพื้นที่ศึกษา แล้วค้นหาจุดศูนย์กลางเชิงโครงข่ายถนน (ไม่ใช้ seed — ผลซ้ำได้เสมอ)")
         st.info(
             "ผลลัพธ์คือ **ศูนย์กลางเชิงโครงข่ายถนน** ของพื้นที่ที่เลือก (ขึ้นกับจุดศูนย์กลาง/รัศมี) "
@@ -8544,9 +7301,8 @@ def _render_sidebar_anchor_panel(locked: bool) -> bool:
 
         run_anchor = st.button(
             "🎯 ค้นหา CBD Anchor อัตโนมัติ",
-            type="primary",
             disabled=locked or not HAS_SCIPY or not center_valid,
-            width="stretch",
+            use_container_width=True,
         )
 
         if result:
@@ -8574,22 +7330,14 @@ def _render_sidebar_anchor_panel(locked: bool) -> bool:
                 + (f" (เตรียม {timings['prep_s']:.2f} · pivot {timings['pivots_s']:.2f} · "
                    f"exact {timings['exact_s']:.2f})" if timings else "")
             )
-            a1, a2 = st.columns(2)
-            cache = st.session_state.setdefault("layer_cache", OrderedDict())
-            anchor_json_key = ("anchor-json", id(result), id(closeness_result), id(evidence_result))
-            anchor_json = lru_get(
-                cache, anchor_json_key, shown,
-                lambda: json.dumps({"composite": result, "closeness": closeness_result,
-                                    "evidence": evidence_result}, ensure_ascii=False, indent=2),
-            )
-            a1.download_button(
-                "⬇ Anchor JSON",
-                anchor_json,
+            st.download_button(
+                "ดาวน์โหลด Anchor JSON",
+                json.dumps({"composite": result, "closeness": closeness_result,
+                            "evidence": evidence_result}, ensure_ascii=False, indent=2),
                 "automated_cbd_anchors.json",
                 "application/json",
-                width="stretch",
             )
-            if a2.button("ล้าง Anchor ที่ค้นหาไว้", width="stretch", disabled=locked):
+            if st.button("ล้าง Anchor ที่ค้นหาไว้", disabled=locked):
                 StateManager.clear_results(["anchor", "anchor_closeness", "anchor_evidence"])
                 st.rerun()
         return run_anchor
@@ -8601,7 +7349,7 @@ def _render_sidebar_rent_panel(locked: bool) -> bool:
 
     Returns ``True`` if the user clicked **คำนวณ Rent Gradient**.
     """
-    with st.expander("💰 ⑥ Rent Gradient (Bid-Rent)", expanded=False):
+    with st.expander("💰 Rent Gradient (Bid-Rent)", expanded=True):
         st.caption("หลัก Alonso-Muth-Mills: **R(d) = R₀ · e^(−λ·d)** — ค่าเช่าลดลงตามระยะจาก CBD")
 
         can_run = (StateManager.get_isochrone_data() is not None
@@ -8610,7 +7358,7 @@ def _render_sidebar_rent_panel(locked: bool) -> bool:
             st.warning("⚠️ **Scope:** กรุณาคำนวณ Isochrone หรือค้นหา Automated Anchor ก่อน", icon="🛑")
 
         # ---- Calibration samples ----
-        st.markdown("**🧾 ตัวอย่างราคาจริง (Calibration)**")
+        st.markdown("##### 🧾 ตัวอย่างราคาจริง (Calibration)")
         st.caption(
             "แนะนำ ≥ 5 จุดที่ระยะต่างกันเพื่อ fit λ จากตลาดจริง (2 จุดคำนวณได้ "
             "แต่ R² = 1 เสมอ จึงไม่บอกคุณภาพ) — เว้นว่างไว้ระบบจะใช้ดัชนี 0–100"
@@ -8621,7 +7369,7 @@ def _render_sidebar_rent_panel(locked: bool) -> bool:
             df,
             num_rows="dynamic",
             hide_index=True,
-            width="stretch",
+            use_container_width=True,
             disabled=locked,
             column_config={
                 "lat": st.column_config.NumberColumn("Lat", format="%.5f"),
@@ -8634,13 +7382,13 @@ def _render_sidebar_rent_panel(locked: bool) -> bool:
 
         st.text_input("หน่วยราคา", key="rent_unit_label", disabled=locked)
 
+        st.caption("เปิด/ปิด Rent Rings · Rent Heat ที่แผง ชั้นแผนที่ (Rent Heat ต้องรัน Network Analysis ก่อน)")
+
         do_rent: bool = st.button(
             "🧮 คำนวณ Rent Gradient",
-            type="primary",
-            width="stretch",
+            use_container_width=True,
             disabled=(not can_run) or locked,
         )
-        st.caption("เปิด/ปิด Rent Rings · Rent Heat ที่แผง ชั้นแผนที่ (Rent Heat ต้องรัน Network Analysis ก่อน)")
 
         # ---- Model summary ----
         rent_data = StateManager.get_rent_data()
@@ -8686,7 +7434,7 @@ def _render_sidebar_rent_panel(locked: bool) -> bool:
 
 def _render_sidebar_isochrone_settings(locked: bool) -> None:
     """Travel mode + minutes for the Isochrone step (moved here from the old map-settings panel)."""
-    st.markdown("**🚗 การเดินทาง (Isochrone)**")
+    st.markdown("##### 🚗 การเดินทาง (Isochrone)")
     st.selectbox(
         "โหมด",
         list(TRAVEL_MODE_NAMES.keys()),
@@ -8706,7 +7454,6 @@ def _layer_available(layer: Layer, ctx: Ctx) -> bool:
 
 def _render_sidebar_layers_panel(ctx: Ctx, locked: bool) -> None:
     """Every layer checkbox in one place, generated from ``LAYERS`` (same ``show_*`` keys as before)."""
-    st.html('<div class="rg-sb-eyebrow">การแสดงผลแผนที่</div>')
     with st.expander("🗺️ ชั้นแผนที่ (Layers)", expanded=True):
         st.selectbox("สไตล์แผนที่", list(MAP_STYLES.keys()), key="map_style_name", disabled=locked)
         for group in PANEL_GROUPS:
@@ -8714,27 +7461,15 @@ def _render_sidebar_layers_panel(ctx: Ctx, locked: bool) -> None:
                           key=lambda layer: layer.panel_rank)
             if not rows:
                 continue
-            active_in_group = sum(
-                1 for layer in rows
-                if st.session_state.get(layer.show_key) and _layer_available(layer, ctx)
-            )
-            st.html(
-                f'<div class="rg-layer-group"><span>{escape(group)}</span>'
-                f'<span class="rg-layer-count">{active_in_group}/{len(rows)}</span></div>'
-            )
+            st.markdown(f"**{group}**")
             for layer in rows:
-                avail = _layer_available(layer, ctx)
-                st.checkbox(
-                    layer.label or layer.title,
-                    key=layer.show_key,
-                    disabled=locked,
-                    help=layer.hint or None,
-                )
-                if layer.requires and not avail:
+                st.checkbox(layer.label or layer.title, key=layer.show_key, disabled=locked)
+                if layer.hint:
+                    st.caption(layer.hint)
+                if layer.requires and not _layer_available(layer, ctx):
                     st.caption(f"⏳ ยังไม่มีข้อมูล — {layer.requires}")
                 if layer.options is not None and st.session_state.get(layer.show_key):
-                    with st.container(key=f"rg_layer_opts_{layer.id}"):
-                        layer.options(ctx, locked)
+                    layer.options(ctx, locked)
 
 
 def _ss_status(params: Dict[str, Any]) -> None:
@@ -8756,7 +7491,7 @@ def _ss_status(params: Dict[str, Any]) -> None:
 def _render_sidebar_space_syntax_panel(locked: bool) -> Dict[str, Any]:
     """Space Syntax panel — what to analyse. Returns the pressed buttons and the chosen parameters."""
     state = st.session_state
-    with st.expander("🧭 ④ Space Syntax (เข้าถึงง่าย แดง→น้ำเงิน)", expanded=False):
+    with st.expander("🧭 Space Syntax (เข้าถึงง่าย แดง→น้ำเงิน)", expanded=True):
         st.caption("ไล่สีทุกช่วงถนนตามคะแนนการเข้าถึง — Integration (NAIN) / Choice (NACH) แบบ Segment Analysis · "
                    "ผลขึ้นเป็นชั้นบนแผนที่ และเป็นมุมมอง 🧭 ใต้แผนที่")
         st.caption(f"ศูนย์พื้นที่ศึกษา: **{float(state['anchor_lat']):.5f}, {float(state['anchor_lon']):.5f}** "
@@ -8845,7 +7580,7 @@ def _fill_shortcut_example() -> None:
 def _render_sidebar_road_scenario_panel(locked: bool) -> Dict[str, bool]:
     """🛣️ Road scenario panel — where the new roads are typed. Returns the pressed buttons."""
     state = st.session_state
-    with st.expander("🛣️ ⑤ จำลองถนนตัดใหม่ (Space Syntax)", expanded=False):
+    with st.expander("🛣️ จำลองถนนตัดใหม่ (คะแนน Space Syntax เปลี่ยนอย่างไร)", expanded=False):
         st.caption("ใส่แนวถนนใหม่ → วิเคราะห์ Space Syntax ซ้ำด้วยค่าตั้งเดิม → ดูว่าถนนเดิมช่วงไหนคะแนนขึ้น/ลง "
                    "และถนนใหม่ได้คะแนนเท่าไร · ต้องกด 🧮 วิเคราะห์ Space Syntax ก่อน")
         note = state.pop("_ss_scn_note", None)
@@ -8871,7 +7606,7 @@ def _render_sidebar_road_scenario_panel(locked: bool) -> Dict[str, bool]:
 def render_sidebar() -> Dict[str, Any]:
     """
     Orchestrate the sidebar in pipeline order:
-    markers + Isochrone → Network → Automated Anchor (sets the study area) → Space Syntax → Road Scenario → Rent Gradient.
+    markers + Isochrone → Network → Automated Anchor (sets the study area) → Space Syntax → Rent Gradient.
     (The layers panel is drawn by ``main`` after the stages ran, so it can show what has data.)
 
     Returns the user's intents: ``calc / network / anchor / rent / space_syntax / road_scenario`` are True for the
@@ -8879,37 +7614,38 @@ def render_sidebar() -> Dict[str, Any]:
     scenario), plus ``ss_params`` / ``ss_status`` (a placeholder for the status line) / ``active`` / ``locked``.
     """
     with st.sidebar:
-        badge_slot = st.empty()
-        ui_locked = st.toggle("🔒 Lock Active Markers + เมนูทั้งหมด", key=StateManager.K_UI_LOCKED)
-        badge_txt = "🔒 ล็อกเมนู" if ui_locked else "Spatial Studio"
-        badge_slot.html(
-            '<div class="rg-sb-brand">'
-            '<span class="rg-sb-brand-title">⚙️ การตั้งค่า</span>'
-            f'<span class="rg-sb-brand-badge">{badge_txt}</span>'
-            '</div>'
-        )
-        _render_sidebar_config_section(ui_locked)
+        st.header("⚙️ การตั้งค่า")
 
-        st.html('<div class="rg-sb-eyebrow">ขั้นตอนการวิเคราะห์</div>')
-        with st.expander("📍 ① หมุด & Isochrone CBD", expanded=True):
-            _render_sidebar_marker_input(ui_locked)
-            active_list = _render_sidebar_marker_list(ui_locked)
-            st.markdown("---")
-            _render_sidebar_isochrone_settings(ui_locked)
-            do_calc: bool = st.button(
-                "🧩 ① คำนวณหา Isochrone CBD",
-                type="primary",
-                width="stretch",
-                disabled=ui_locked,
-            )
-            st.markdown("---")
-            st.text_input("Geoapify API Key", key="api_key", type="password", disabled=ui_locked)
+        ui_locked = st.toggle("🔒 Lock Active Markers + เมนูทั้งหมด", key=StateManager.K_UI_LOCKED)
+        _render_sidebar_config_section(ui_locked)
+        st.markdown("---")
+        _render_sidebar_marker_input(ui_locked)
+
+        st.text_input("Geoapify API Key", key="api_key", type="password", disabled=ui_locked)
+
+        active_list = _render_sidebar_marker_list(ui_locked)
+        _render_sidebar_isochrone_settings(ui_locked)
+
+        do_calc: bool = st.button(
+            "🧩 ① คำนวณหา Isochrone CBD",
+            type="primary",
+            use_container_width=True,
+            disabled=ui_locked,
+        )
+        st.markdown("---")
 
         do_network = _render_sidebar_network_panel(ui_locked)
+        st.markdown("---")
+
         do_anchor = _render_sidebar_anchor_panel(ui_locked)
+        st.markdown("---")
+
         space_syntax = _render_sidebar_space_syntax_panel(ui_locked)
         road_scenario = _render_sidebar_road_scenario_panel(ui_locked)
+        st.markdown("---")
+
         do_rent = _render_sidebar_rent_panel(ui_locked)
+        st.markdown("---")
 
     return {"calc": do_calc, "network": do_network, "anchor": do_anchor, "rent": do_rent,
             "space_syntax": space_syntax["run"] or space_syntax["demo"], "demo": space_syntax["demo"],
@@ -8926,88 +7662,12 @@ def _stability_popup(result: Dict[str, Any]) -> str:
             f"(max drift {stability['max_drift_m']:.0f} m, indicative)")
 
 
-def render_header(ctx: Optional[Ctx] = None) -> None:
-    """หัวเรื่อง + แถบสถานะขั้นตอนหลัก 5 ขั้นตามหลักการ Bid-Rent & Space Syntax."""
-    active_n = len(StateManager.get_active_markers())
-    iso_data = StateManager.get_isochrone_data()
-    inter_data = StateManager.get_intersection_data()
-    net_data = StateManager.get_network_data()
-    rent_data = StateManager.get_rent_data()
-    auto_anchor = st.session_state.get(StateManager.K_AUTO_ANCHOR)
-    ss_result = st.session_state.get(SS_RESULT)
-    ss_scn = st.session_state.get(SS_SCENARIO)
-    locked = bool(st.session_state.get(StateManager.K_UI_LOCKED, False))
-
-    has_net = bool(net_data and "error" not in net_data)
-    has_rent = bool(rent_data and "error" not in rent_data)
-    has_cbd = bool(inter_data or auto_anchor)
-
-    # Top-right live status pills
-    pills = []
-    if locked:
-        pills.append('<span class="rg-pill rg-pill-accent">🔒 ล็อกเมนู</span>')
-    if ctx is not None:
-        pills.append(
-            f'<span class="rg-pill rg-pill-mono">{ctx.center[0]:.4f}, {ctx.center[1]:.4f}</span>'
-        )
-    if has_rent:
-        model = rent_data["model"]
-        mode_txt = "ดัชนี 0–100" if model.get("is_index") else f"Calibrated (n={model.get('n_samples', 0)})"
-        pills.append(f'<span class="rg-pill rg-pill-accent">Bid-Rent · {escape(mode_txt)}</span>')
-    if ss_result is not None:
-        scn_tag = " + จำลองถนนใหม่" if ss_scn else ""
-        pills.append(f'<span class="rg-pill rg-pill-accent">Space Syntax{scn_tag}</span>')
-
-    # Live 5-step pipeline stepper (exact core workflow principles)
-    cbd_meta = "รอ Isochrone / Anchor"
-    if inter_data:
-        feats = inter_data.get("features") or []
-        area = approx_geom_area_km2(feats[0]["geometry"]) if feats else None
-        cbd_meta = f"CBD {area:.2f} km²" if area is not None else "พบ CBD Zone"
-    elif auto_anchor:
-        cbd_meta = "Automated Anchor"
-
-    net_meta = (
-        f"{net_data.get('stats', {}).get('nodes_count', 0):,} โหนด"
-        if has_net else "รอวิเคราะห์ถนน"
-    )
-    ss_meta = (
-        f"{ss_result.meta['n_segments']:,} segment"
-        if ss_result is not None else "พร้อมวิเคราะห์"
-    )
-    rent_meta = (
-        f"λ = {rent_data['model']['lam']:.4f}/km"
-        if has_rent else "R(d) = R₀·e^(−λd)"
-    )
-    steps = [
-        ("1", "หมุด & Isochrone", f"{active_n} หมุด · {'พร้อม' if iso_data else 'รอคำนวณ'}", bool(iso_data)),
-        ("2", "CBD / Anchor", cbd_meta, has_cbd),
-        ("3", "Network & Golden", net_meta, has_net),
-        ("4", "Space Syntax", ss_meta, ss_result is not None),
-        ("5", "Rent Gradient", rent_meta, has_rent),
-    ]
-    step_html = "".join(
-        f'<div class="rg-step{" is-done" if done else ""}">'
-        f'<div class="rg-step-num">{"✓" if done else num}</div>'
-        f'<div class="rg-step-body">'
-        f'<div class="rg-step-title">{escape(title)}</div>'
-        f'<div class="rg-step-meta">{escape(meta)}</div>'
-        f'</div></div>'
-        for num, title, meta, done in steps
-    )
-
-    st.html(
-        '<div class="rg-masthead">'
-        '<div>'
-        '<h2 class="rg-masthead-title">Rent Gradient — Bid-Rent CBD Analysis</h2>'
-        '<p class="rg-masthead-sub">'
-        '① จุดกึ่งกลางประชากร → ② Isochrone 20 นาทีหา C20 → ③ Isochrone 5 นาทีหา C5 → '
-        '④ Golden Spots &amp; Space Syntax → ⑤ Rent Gradient'
-        '</p>'
-        '</div>'
-        f'<div class="rg-masthead-pills">{"".join(pills)}</div>'
-        '</div>'
-        f'<div class="rg-stepper">{step_html}</div>'
+def render_header() -> None:
+    """หัวเรื่อง + สรุปหลักการของหน้าแบบย่อ."""
+    st.markdown("#### 💹 Rent Gradient — Bid-Rent CBD Analysis")
+    st.caption(
+        "① เริ่มใกล้ศูนย์กลางประชากร → ② Isochrone 20 นาทีหา C20 → "
+        "③ Isochrone 5 นาทีหา C5 → ④ Golden Spots → ⑤ Rent Gradient"
     )
     st.caption("🧭 ชั้น Space Syntax: ไล่สีทุกช่วงถนนตามการเข้าถึง 🔴 ง่ายที่สุด → 🔵 ยากที่สุด "
                "— วิเคราะห์ที่แผง Space Syntax แล้วเปิด/ปิดที่แผง ชั้นแผนที่")
@@ -9015,53 +7675,35 @@ def render_header(ctx: Optional[Ctx] = None) -> None:
 
 def render_metrics_row() -> None:
     """แถวตัวชี้วัดสรุปเหนือแผนที่."""
-    total_n = len(StateManager.get_markers())
     active_n = len(StateManager.get_active_markers())
     inter_data = StateManager.get_intersection_data()
     net_data = StateManager.get_network_data()
     rent_data = StateManager.get_rent_data()
-    auto_anchor = st.session_state.get(StateManager.K_AUTO_ANCHOR)
 
-    with st.container(key="rg_kpi_strip"):
-        c1, c2, c3, c4, c5 = st.columns(5)
-        marker_delta = f"จากทั้งหมด {total_n} หมุด" if total_n != active_n else ("พร้อมคำนวณ" if active_n else "ยังไม่ปักหมุด")
-        c1.metric("📍 หมุด Active", active_n, delta=marker_delta, delta_color="off")
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("📍 หมุด Active", active_n)
 
-        cbd_txt, cbd_delta = "—", "ยังไม่คำนวณ"
-        if inter_data:
-            feats = inter_data.get("features") or []
-            area = approx_geom_area_km2(feats[0]["geometry"]) if feats else None
-            cbd_txt = f"{area:.2f} km²" if area is not None else "พบแล้ว"
-            cbd_delta = "พื้นที่ทับซ้อน CBD"
-        elif auto_anchor:
-            cbd_delta = "มี Automated Anchor"
-        c2.metric("🎯 CBD Zone", cbd_txt, delta=cbd_delta, delta_color="off")
+    cbd_txt = "—"
+    if inter_data:
+        feats = inter_data.get("features") or []
+        area = approx_geom_area_km2(feats[0]["geometry"]) if feats else None
+        cbd_txt = f"{area:.2f} km²" if area is not None else "พบแล้ว"
+    c2.metric("🎯 CBD Zone", cbd_txt)
 
-        net_txt, net_delta = "—", "รันขั้นตอน ②"
-        if net_data and "error" not in net_data:
-            stats = net_data.get("stats", {})
-            net_txt = f"{stats.get('nodes_count', 0):,} โหนด"
-            n_gold = len(net_data.get("golden_spots") or [])
-            net_delta = f"💎 {n_gold} Golden Spots" if n_gold else f"{stats.get('edges_count', 0):,} ถนน"
-        c3.metric("🕸️ Network", net_txt, delta=net_delta, delta_color="off")
+    net_txt = "—"
+    if net_data and "error" not in net_data:
+        stats = net_data.get("stats", {})
+        net_txt = f"{stats.get('nodes_count', 0):,} โหนด"
+    c3.metric("🕸️ Network", net_txt)
 
-        lam_txt, lam_delta = "—", "รันขั้นตอน ⑥"
-        half_txt, half_delta = "—", "ระยะลดลงครึ่งหนึ่ง"
-        if rent_data and "error" not in rent_data:
-            model = rent_data["model"]
-            lam_txt = f"{model['lam']:.4f}/km"
-            if model.get("is_index"):
-                lam_delta = "โหมดดัชนี (0–100)"
-            elif model.get("r2") is not None and _fit_dof(model) > 0:
-                lam_delta = f"Calibrated · R² {model['r2']:.3f}"
-            else:
-                lam_delta = f"Calibrated · n={model.get('n_samples', 0)}"
-            half = model.get("half_dist_km")
-            half_txt = f"{half:.2f} km" if half else "∞"
-            r0_str = f"{model['r0']:,.0f}" if not model["is_index"] else f"{model['r0']:.0f} ดัชนี"
-            half_delta = f"R₀ = {r0_str}"
-        c4.metric("📉 λ (Rent Gradient)", lam_txt, delta=lam_delta, delta_color="off")
-        c5.metric("½ ราคา ที่ระยะ", half_txt, delta=half_delta, delta_color="off")
+    lam_txt, half_txt = "—", "—"
+    if rent_data and "error" not in rent_data:
+        model = rent_data["model"]
+        lam_txt = f"{model['lam']:.4f}/km"
+        half = model.get("half_dist_km")
+        half_txt = f"{half:.2f} km" if half else "∞"
+    c4.metric("📉 λ (Rent Gradient)", lam_txt)
+    c5.metric("½ ราคา ที่ระยะ", half_txt)
 
 
 def _build_bid_rent_figure(rent_data: Dict[str, Any]):
@@ -9079,9 +7721,7 @@ def _build_bid_rent_figure(rent_data: Dict[str, Any]):
             y=curve["r"],
             mode="lines",
             name="Bid-Rent Curve (โมเดล)",
-            line=dict(color=CHART_COLOR_CURVE, width=2.8),
-            fill="tozeroy",
-            fillcolor="rgba(42, 120, 214, 0.10)",
+            line=dict(color=CHART_COLOR_CURVE, width=2.5),
             hovertemplate="ระยะ %{x:.2f} km<br>ค่าเช่า %{y:,.1f}<extra></extra>",
         )
     )
@@ -9096,8 +7736,8 @@ def _build_bid_rent_figure(rent_data: Dict[str, Any]):
                 name="ตัวอย่างราคาจริง",
                 marker=dict(
                     color=CHART_COLOR_SAMPLES,
-                    size=10.5,
-                    line=dict(color="#ffffff", width=1.8),
+                    size=10,
+                    line=dict(color="#ffffff", width=1.5),
                 ),
                 hovertemplate="ระยะ %{x:.2f} km<br>ราคาจริง %{y:,.1f}<extra></extra>",
             )
@@ -9107,37 +7747,31 @@ def _build_bid_rent_figure(rent_data: Dict[str, Any]):
     if half and half <= model["d_max_km"]:
         fig.add_vline(
             x=half,
-            line_dash="dot",
-            line_width=1.6,
+            line_dash="dash",
             line_color=CHART_COLOR_MUTED,
-            annotation_text=f"  d½ = {half:.2f} km  ",
-            annotation_position="top right",
-            annotation_font_size=12,
+            annotation_text=f"d½ = {half:.2f} km",
             annotation_font_color=CHART_COLOR_MUTED,
         )
 
     fig.update_layout(
-        height=400,
-        margin=dict(l=12, r=16, t=34, b=14),
+        height=380,
+        margin=dict(l=10, r=10, t=30, b=10),
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
         hovermode="x unified",
-        legend=dict(orientation="h", yanchor="bottom", y=1.03, x=0, font=dict(size=12.5)),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
         xaxis=dict(
             title="ระยะทางจาก CBD (km)",
-            gridcolor="rgba(137,135,129,0.18)",
+            gridcolor="rgba(137,135,129,0.25)",
             zeroline=False,
-            showline=True,
-            linecolor="rgba(137,135,129,0.28)",
         ),
         yaxis=dict(
             title=unit_text,
-            gridcolor="rgba(137,135,129,0.18)",
+            gridcolor="rgba(137,135,129,0.25)",
             zeroline=False,
             rangemode="tozero",
-            showline=False,
         ),
-        font=dict(family="IBM Plex Sans Thai, system-ui, -apple-system, sans-serif", size=13),
+        font=dict(size=13),
     )
     return fig
 
@@ -9239,9 +7873,8 @@ def view_space_syntax(ctx: Ctx) -> None:
         notes.append(f"⚡ Global ประมาณด้วย pivot {result.meta['pivots']:,} จุด (segment เกิน "
                      f"{result.meta['max_exact_segments']:,})")
     st.caption(" · ".join(notes))
-    with st.container(key="rg_ss_subnav"):
-        sub = st.radio("มุมมอง Space Syntax", list(SS_VIEW_LABELS), horizontal=True, key="ss_view",
-                       format_func=SS_VIEW_LABELS.get, label_visibility="collapsed")
+    sub = st.radio("มุมมอง Space Syntax", list(SS_VIEW_LABELS), horizontal=True, key="ss_view",
+                   format_func=SS_VIEW_LABELS.get, label_visibility="collapsed")
     measure, rkey, palette = d["measure"], d["rkey"], d["palette"]
     st.caption(f"แสดง: {MEASURES[measure]['title']} · รัศมี {radius_label_for(rkey)} · {SCALE_MODES[d['scale']]} "
                "— เปลี่ยนได้ที่แผง ชั้นแผนที่")
@@ -9281,19 +7914,7 @@ def view_space_syntax(ctx: Ctx) -> None:
         if np.isfinite(scaled["score"][nearest]):
             st.info(f"📍 จุดยึด CBD ของ Rent Gradient ({anchor['source']}) อยู่ใกล้ segment คะแนน "
                     f"**{scaled['score'][nearest]:.0f}/100** ({_segment_label(net, nearest)})")
-    stats_key = ("ss-stats", measure, rkey, palette, d["scale"], d["thick"])
-
-    def _build_ss_stats() -> Tuple[Any, pd.DataFrame, bytes, str]:
-        fig = histogram_figure(scaled, palette, index_name)
-        summary = highway_summary(net, scaled["score"], values, mask)
-        frame = segment_table(net, result, mask)
-        csv_bytes = frame.to_csv(index=False).encode("utf-8-sig")
-        columns = {**payload["columns"], **result_columns(net, result)}
-        geojson_str = json.dumps(segments_geojson(net, columns, mask), ensure_ascii=False)
-        return fig, summary, csv_bytes, geojson_str
-
-    hist_fig, summary, csv_bytes, geojson = lru_get(ctx.cache, stats_key, result, _build_ss_stats)
-    st.plotly_chart(hist_fig, width="stretch")
+    st.plotly_chart(histogram_figure(scaled, palette, index_name), width="stretch")
     if top:
         st.markdown(f"**🏆 จุดที่ {MEASURES[measure]['thai']}สูงสุด** (ห่างกันอย่างน้อย "
                     f"{top_spacing_m(net, mask):,.0f} m)")
@@ -9307,6 +7928,7 @@ def view_space_syntax(ctx: Ctx) -> None:
             "Lat": st.column_config.NumberColumn(format="%.5f"),
             "Lon": st.column_config.NumberColumn(format="%.5f")})
     with st.expander("🛣️ คะแนนเฉลี่ยตามประเภทถนน (ถ่วงด้วยความยาว)"):
+        summary = highway_summary(net, scaled["score"], values, mask)
         st.dataframe(summary.rename(columns={
             "highway": "highway", "segments": "segment", "length_km": "ยาว (km)", "mean_score": "คะแนนเฉลี่ย",
             "mean_value": f"{index_name} เฉลี่ย"}), hide_index=True, width="stretch", column_config={
@@ -9314,8 +7936,11 @@ def view_space_syntax(ctx: Ctx) -> None:
             "คะแนนเฉลี่ย": st.column_config.NumberColumn(format="%.1f"),
             f"{index_name} เฉลี่ย": st.column_config.NumberColumn(format="%.3f")})
     d1, d2 = st.columns(2)
-    d1.download_button("⬇️ CSV (ทุกรัศมี/ตัวชี้วัด)", csv_bytes,
+    frame = segment_table(net, result, mask)
+    d1.download_button("⬇️ CSV (ทุกรัศมี/ตัวชี้วัด)", frame.to_csv(index=False).encode("utf-8-sig"),
                        file_name="space_syntax_segments.csv", mime="text/csv")
+    columns = {**payload["columns"], **result_columns(net, result)}
+    geojson = json.dumps(segments_geojson(net, columns, mask), ensure_ascii=False)
     d2.download_button("⬇️ GeoJSON (พร้อมสี)", geojson, file_name="space_syntax_segments.geojson",
                        mime="application/geo+json")
 
@@ -9474,28 +8099,24 @@ def view_road_scenario(ctx: Ctx) -> None:
                     f"(**{cmp['pct'][nearest]:+.1f}%**) · คะแนน "
                     f"{_score_sum(cmp['score_before'][nearest], cmp['score_change'][nearest], cmp['score_after'][nearest])}")
 
-    def _build_scn_csv() -> bytes:
-        frame = segment_table(net, view.result, mask)[["segment", "name", "highway", "length_m", "mid_lat", "mid_lon"]]
-        rows = frame["segment"].to_numpy()
-        frame = frame.assign(**{"road": "existing", f"{index_name}_before": np.round(cmp["before"][rows], 6),
-                                f"{index_name}_after": np.round(cmp["after"][rows], 6),
-                                "change_pct": np.round(cmp["pct"][rows], 3),
-                                "score_before": np.round(cmp["score_before"][rows], 1),
-                                "score_change": np.round(cmp["score_change"][rows], 1),
-                                "score_after": np.round(cmp["score_after"][rows], 1)})
-        new = np.flatnonzero(scenario.is_new)                # the new roads' own rows: no "before", only "after"
-        frame = pd.concat([frame, pd.DataFrame({
-            "segment": [f"new-{s}" for s in new], "name": [scenario.net.seg_name[s] for s in new],
-            "highway": [scenario.net.seg_highway[s] for s in new], "length_m": np.round(scenario.net.seg_len[new], 1),
-            "mid_lat": np.round(scenario.net.seg_mid_lonlat[new, 1], 6),
-            "mid_lon": np.round(scenario.net.seg_mid_lonlat[new, 0], 6), "road": "new",
-            f"{index_name}_after": np.round(cmp["after_all"][new], 6),
-            "score_after": np.round(cmp["score_after_all"][new], 1)})], ignore_index=True)
-        return frame.to_csv(index=False).encode("utf-8-sig")
-
-    scn_csv_bytes = lru_get(ctx.cache, ("scn-csv", d["measure"], d["rkey"], d["scale"]), scn.result, _build_scn_csv)
+    frame = segment_table(net, view.result, mask)[["segment", "name", "highway", "length_m", "mid_lat", "mid_lon"]]
+    rows = frame["segment"].to_numpy()
+    frame = frame.assign(**{"road": "existing", f"{index_name}_before": np.round(cmp["before"][rows], 6),
+                            f"{index_name}_after": np.round(cmp["after"][rows], 6),
+                            "change_pct": np.round(cmp["pct"][rows], 3),
+                            "score_before": np.round(cmp["score_before"][rows], 1),
+                            "score_change": np.round(cmp["score_change"][rows], 1),
+                            "score_after": np.round(cmp["score_after"][rows], 1)})
+    new = np.flatnonzero(scenario.is_new)                # the new roads' own rows: no "before", only "after"
+    frame = pd.concat([frame, pd.DataFrame({
+        "segment": [f"new-{s}" for s in new], "name": [scenario.net.seg_name[s] for s in new],
+        "highway": [scenario.net.seg_highway[s] for s in new], "length_m": np.round(scenario.net.seg_len[new], 1),
+        "mid_lat": np.round(scenario.net.seg_mid_lonlat[new, 1], 6),
+        "mid_lon": np.round(scenario.net.seg_mid_lonlat[new, 0], 6), "road": "new",
+        f"{index_name}_after": np.round(cmp["after_all"][new], 6),
+        "score_after": np.round(cmp["score_after_all"][new], 1)})], ignore_index=True)
     st.download_button("⬇️ CSV ก่อน/หลัง ถนนเดิม + ถนนใหม่ (ตัวชี้วัด·รัศมีที่แสดง)",
-                       scn_csv_bytes,
+                       frame.to_csv(index=False).encode("utf-8-sig"),
                        file_name=f"road_scenario_{d['measure']}_{d['rkey']}.csv", mime="text/csv")
     with st.expander("📖 จำลองอย่างไร / อ่านผลอย่างไร"):
         _render_scenario_help()
@@ -9662,121 +8283,108 @@ def view_theory(_ctx: Ctx) -> None:
    Tints are mixes of currentColor, so no hex needs to know which theme is active; one calm teal accent. */
 .rg-guide {
     --rg-accent: #1f7a70;
-    --rg-line: color-mix(in srgb, currentColor 16%, transparent);
-    --rg-soft: color-mix(in srgb, currentColor 3.5%, transparent);
-    --rg-muted: color-mix(in srgb, currentColor 70%, transparent);
-    max-width: 960px;
+    --rg-line: color-mix(in srgb, currentColor 22%, transparent);
+    --rg-soft: color-mix(in srgb, currentColor 6%, transparent);
+    --rg-muted: color-mix(in srgb, currentColor 75%, transparent);
+    max-width: 920px;
     margin: 0 auto;
     color: inherit;
     font-family: inherit;
 }
 .rg-guide * { box-sizing: border-box; }
 .rg-guide .principle {
-    padding: 20px 24px;
+    padding: 20px 22px;
     border: 1px solid var(--rg-line);
     border-left: 4px solid var(--rg-accent);
     border-radius: 14px;
     background: var(--rg-soft);
 }
 .rg-guide .label {
-    margin-bottom: 6px;
+    margin-bottom: 5px;
     color: var(--rg-muted);
-    font-size: .74rem;
+    font-size: .76rem;
     font-weight: 800;
-    letter-spacing: .09em;
-    text-transform: uppercase;
+    letter-spacing: .08em;
 }
 .rg-guide h3 {
-    margin: 0 0 8px;
+    margin: 0 0 7px;
     color: inherit;
-    font-size: clamp(1.12rem, 2.3vw, 1.45rem);
-    letter-spacing: -0.015em;
+    font-size: clamp(1.15rem, 2.6vw, 1.55rem);
 }
-.rg-guide p { margin: 0; color: var(--rg-muted); line-height: 1.68; }
+.rg-guide p { margin: 0; color: var(--rg-muted); line-height: 1.65; }
 .rg-guide code {
-    padding: 2px 7px;
+    padding: 2px 6px;
     border-radius: 6px;
     color: inherit;
     background: color-mix(in srgb, currentColor 10%, transparent);
-    font-size: .88em;
 }
 .rg-guide .flow-title {
     margin: 22px 0 11px;
     color: inherit;
-    font-size: 1.02rem;
+    font-size: 1.05rem;
     font-weight: 700;
 }
 .rg-guide .flow {
     display: grid;
-    gap: 8px;
+    gap: 9px;
 }
 .rg-guide .step {
     display: grid;
-    grid-template-columns: 36px 1fr;
-    gap: 13px;
+    grid-template-columns: 38px 1fr;
+    gap: 12px;
     align-items: start;
-    padding: 13px 16px;
+    padding: 13px 15px;
     border: 1px solid var(--rg-line);
-    border-radius: 12px;
+    border-radius: 13px;
     background: var(--rg-soft);
-    transition: border-color 150ms ease, background 150ms ease;
-}
-.rg-guide .step:hover {
-    border-color: color-mix(in srgb, #1f7a70 45%, transparent);
-    background: color-mix(in srgb, currentColor 5.5%, transparent);
 }
 .rg-guide .number {
     display: grid;
-    width: 32px;
-    height: 32px;
+    width: 34px;
+    height: 34px;
     place-items: center;
-    border-radius: 9px;
+    border-radius: 10px;
     color: #fff;
     background: var(--rg-accent);
     font-weight: 800;
-    font-size: .86rem;
 }
 .rg-guide .step b {
     display: block;
     margin-bottom: 2px;
     color: inherit;
-    font-size: .94rem;
 }
 .rg-guide .step span {
     color: var(--rg-muted);
-    font-size: .86rem;
-    line-height: 1.58;
+    font-size: .88rem;
+    line-height: 1.55;
 }
 .rg-guide .notes {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
-    gap: 10px;
-    margin-top: 14px;
+    gap: 9px;
+    margin-top: 12px;
 }
 .rg-guide .note {
-    padding: 13px 15px;
+    padding: 13px 14px;
     border: 1px solid var(--rg-line);
     border-radius: 12px;
     color: var(--rg-muted);
     background: var(--rg-soft);
-    font-size: .83rem;
-    line-height: 1.55;
+    font-size: .84rem;
 }
 .rg-guide .note b {
     display: block;
-    margin-bottom: 4px;
+    margin-bottom: 3px;
     color: inherit;
 }
 .rg-guide .formula {
     margin-top: 12px;
-    padding: 14px 18px;
-    border: 1px solid var(--rg-line);
+    padding: 14px 16px;
     border-left: 4px solid var(--rg-accent);
     border-radius: 0 12px 12px 0;
     color: var(--rg-muted);
     background: var(--rg-soft);
-    font-size: .86rem;
-    line-height: 1.6;
+    font-size: .88rem;
 }
 .rg-guide .formula b { color: inherit; }
 @media (max-width: 680px) {
@@ -9889,60 +8497,17 @@ VIEWS: Tuple[Tuple[str, str, Callable[[Ctx], None]], ...] = (
     ("theory", "📐 หลักการ", view_theory),
 )
 
-_VIEW_META: Dict[str, Tuple[str, str]] = {
-    "curve": ("📈 Bid-Rent Curve", "เส้นโค้งค่าเช่า/มูลค่าที่ดินตามระยะทางจาก CBD — Alonso-Muth-Mills R(d) = R₀·e^(−λd)"),
-    "rings": ("🧾 Ring Report", "สรุปรายวงแหวนระยะทางจาก CBD พร้อมความหนาแน่นโครงข่ายถนนและ Value Gap"),
-    "gold": ("💎 Golden Land Spots", "จุดทำเลศักยภาพสูงรอบ CBD — ผสาน Closeness · Degree · Low-Traffic Bonus"),
-    "marks": ("📍 หมุด & ราคาประเมิน", "พิกัดหมุดที่ปักไว้ ระยะจาก CBD และค่าเช่าคาดการณ์รายจุด"),
-    "space_syntax": ("🧭 Space Syntax Analytics", "วิเคราะห์ Segment Analysis (Integration NAIN / Choice NACH) พร้อมกราฟและอันดับถนน"),
-    "road_scenario": ("🛣️ จำลองถนนตัดใหม่", "เปรียบเทียบคะแนน Space Syntax ก่อนและหลังตัดถนนใหม่ ทั้งรายช่วงถนนและทั้งโครงข่าย"),
-    "theory": ("📐 หลักการและขั้นตอนการวิเคราะห์", "กรอบแนวคิด Alonso-Muth-Mills และลำดับ Flow การหา C20 → C5 → Golden Spots → Rent Gradient"),
-}
-
-
-def _render_view_header(choice: str, ctx: Ctx) -> None:
-    """Contextual section header inside the Analytics Studio card."""
-    title, desc = _VIEW_META.get(choice, (choice, ""))
-    badge = ""
-    if choice in ("curve", "rings") and ctx.rent:
-        model = ctx.rent["model"]
-        tag = "โหมดดัชนี 0–100" if model.get("is_index") else f"Calibrated · n={model.get('n_samples', 0)}"
-        badge = f'<span class="rg-pill rg-pill-accent">{escape(tag)}</span>'
-    elif choice == "gold" and ctx.net and ctx.net.get("golden_spots"):
-        badge = f'<span class="rg-pill rg-pill-accent">{len(ctx.net["golden_spots"])} จุดทำเลทอง</span>'
-    elif choice == "marks":
-        active_n = sum(1 for m in ctx.markers if m.get("active", True))
-        badge = f'<span class="rg-pill">Active {active_n}/{len(ctx.markers)} หมุด</span>'
-    elif choice == "space_syntax" and ctx.ss is not None:
-        d = ctx.ss.display
-        tag = f"{MEASURES[d['measure']]['title']} · {radius_label_for(d['rkey'])}"
-        badge = f'<span class="rg-pill rg-pill-accent">{escape(tag)}</span>'
-    elif choice == "road_scenario" and ctx.scenario is not None and ctx.ss is not None:
-        d = ctx.ss.display
-        tag = f"{len(ctx.scenario.scenario.roads)} ถนนใหม่ · {MEASURES[d['measure']]['title']}"
-        badge = f'<span class="rg-pill rg-pill-accent">{escape(tag)}</span>'
-    st.html(
-        '<div class="rg-view-head">'
-        f'<div><div class="rg-view-title">{escape(title)}</div>'
-        f'<div class="rg-view-desc">{escape(desc)}</div></div>'
-        f'<div>{badge}</div>'
-        '</div>'
-    )
-
 
 def render_views(ctx: Ctx) -> None:
     """Analytics under the map. Only the chosen view runs — ``st.tabs`` would run every tab on every rerun."""
     labels = {key: label for key, label, _ in VIEWS}
     if st.session_state.get("analytics_view") not in labels:
         st.session_state["analytics_view"] = next(iter(labels))
-    with st.container(key="rg_view_nav"):
-        choice = st.radio("มุมมองวิเคราะห์", list(labels), horizontal=True, key="analytics_view",
-                          format_func=labels.get, label_visibility="collapsed")
-    with st.container(key="rg_analytics_card"):
-        _render_view_header(choice, ctx)
-        for key, _label, view in VIEWS:
-            if key == choice:
-                view(ctx)
+    choice = st.radio("มุมมองวิเคราะห์", list(labels), horizontal=True, key="analytics_view",
+                      format_func=labels.get, label_visibility="collapsed")
+    for key, _label, view in VIEWS:
+        if key == choice:
+            view(ctx)
 
 
 # ============================================================================
@@ -9983,15 +8548,14 @@ def perform_calculation(
                 continue
 
             for f in features:
-                props = dict(f.get("properties") or {})
-                props.update(
+                f["properties"].update(
                     {
-                        "travel_time_minutes": props.get("value", 0) / 60,
+                        "travel_time_minutes": f["properties"].get("value", 0) / 60,
                         "original_index": orig_idx,
                         "active_index": act_idx,
                     }
                 )
-                all_features.append({**f, "properties": props})
+                all_features.append(f)
 
         # Display collected errors
         for error in errors:
@@ -10438,7 +9002,17 @@ def run_stages(intents: Dict[str, Any]) -> None:
 
 def main() -> None:
     st.set_page_config(**PAGE_CONFIG)
-    st.html(APP_THEME_CSS)
+
+    # Inject minimal CSS to fix spacing
+    st.markdown(
+        "<style>"
+        ".block-container { padding-top: 2rem; padding-bottom: 0rem; } "
+        "h1 { margin-bottom: 0px; } "
+        "div[data-testid=\"stHorizontalBlock\"] button "
+        "{ padding: 0rem 0.5rem; }"
+        "</style>",
+        unsafe_allow_html=True,
+    )
 
     StateManager.initialize()
     skipped = st.session_state.pop("_import_skipped", None)
@@ -10452,7 +9026,7 @@ def main() -> None:
     ctx = build_ctx()                           # 3. one read-only snapshot for the layers
     with st.sidebar:
         _render_sidebar_layers_panel(ctx, intents["locked"])
-    render_header(ctx)
+    render_header()
     render_metrics_row()
     render_map(ctx)
     render_views(ctx)
