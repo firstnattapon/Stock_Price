@@ -904,10 +904,6 @@ if HAS_NUMBA:
                             if d_indptr[v] < d_indptr[v + 1]:
                                 dhsize = _lheap_push(d_hv, d_hd, dhsize, v, nd)
 
-                if with_choice:
-                    for j in range(n_pop):
-                        sub_w[d_order[j]] = 0
-
                 n_reached = 0
                 for ii in range(n_in):
                     s = int(inside_segs[ii])
@@ -969,6 +965,7 @@ if HAS_NUMBA:
                     for j in range(n_pop - 1, -1, -1):
                         v = int(d_order[j])
                         w = sub_w[v]
+                        sub_w[v] = 0
                         p = int(d_pred[v])
                         if p >= 0:
                             sub_w[p] += w
@@ -997,6 +994,7 @@ if HAS_NUMBA:
         n_orig = len(origins)
         n_mem = len(members)
         n_states = 2 * n_seg
+        all_segs = n_mem == n_seg
 
         td_exact = np.zeros(n_orig, dtype=np.float64) if exact_mode else np.empty(0, dtype=np.float64)
         td_pivot = np.zeros(n_seg, dtype=np.float64) if not exact_mode else np.empty(0, dtype=np.float64)
@@ -1086,14 +1084,10 @@ if HAS_NUMBA:
                             if d_indptr[v] < d_indptr[v + 1]:
                                 dhsize = _lheap_push(d_hv, d_hd, dhsize, v, nd)
 
-            if with_choice:
-                for j in range(n_pop):
-                    sub_w[d_order[j]] = 0
-
             if exact_mode:
                 n_r = 0
                 for mi in range(n_mem):
-                    s = int(members[mi])
+                    s = mi if all_segs else int(members[mi])
                     s0 = s << 1
                     s1 = s0 + 1
                     d0 = d_dist[s0]
@@ -1122,6 +1116,7 @@ if HAS_NUMBA:
                     for j in range(n_pop - 1, -1, -1):
                         v = int(d_order[j])
                         w = sub_w[v]
+                        sub_w[v] = 0
                         p = int(d_pred[v])
                         if p >= 0:
                             sub_w[p] += w
@@ -1130,7 +1125,7 @@ if HAS_NUMBA:
                                 ch_int[ps] += w
             else:
                 for mi in range(n_mem):
-                    s = int(members[mi])
+                    s = mi if all_segs else int(members[mi])
                     s0 = s << 1
                     s1 = s0 + 1
                     d0 = d_dist[s0]
@@ -1157,6 +1152,7 @@ if HAS_NUMBA:
                     for j in range(n_pop - 1, -1, -1):
                         v = int(d_order[j])
                         w = sub_w[v]
+                        sub_w[v] = 0
                         p = int(d_pred[v])
                         if p >= 0:
                             sub_w[p] += w
@@ -1809,6 +1805,53 @@ if HAS_NUMBA:
                         best_k = k
                 out[r, c] = best_k
         return out
+
+    # ------------------------------------------------------------------
+    # KERNEL 12: Batched Segment Arc-Lengths & Flat Pieces for add_new_roads
+    # ------------------------------------------------------------------
+    @njit(cache=True, nogil=True)
+    def network_flat_pieces_numba(
+        all_xy: np.ndarray,
+        offsets: np.ndarray,
+        seg_len: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        n_seg = len(seg_len)
+        n_pts = len(all_xy)
+        n_pieces = n_pts - n_seg if n_pts >= n_seg else 0
+        all_cum = np.empty(n_pts, dtype=np.float64)
+        scales = np.empty(n_seg, dtype=np.float64)
+        p0 = np.empty((n_pieces, 2), dtype=np.float64)
+        p1 = np.empty((n_pieces, 2), dtype=np.float64)
+        owner = np.empty(n_pieces, dtype=np.int64)
+        t0 = np.empty(n_pieces, dtype=np.float64)
+
+        p_idx = 0
+        for s in range(n_seg):
+            o0 = int(offsets[s])
+            o1 = int(offsets[s + 1])
+            m = o1 - o0
+            if m <= 0:
+                scales[s] = 1.0
+                continue
+            all_cum[o0] = 0.0
+            acc = 0.0
+            for i in range(m - 1):
+                x0 = all_xy[o0 + i, 0]
+                y0 = all_xy[o0 + i, 1]
+                x1 = all_xy[o0 + i + 1, 0]
+                y1 = all_xy[o0 + i + 1, 1]
+                p0[p_idx, 0] = x0
+                p0[p_idx, 1] = y0
+                p1[p_idx, 0] = x1
+                p1[p_idx, 1] = y1
+                owner[p_idx] = s
+                t0[p_idx] = acc
+                acc += np.hypot(x1 - x0, y1 - y0)
+                all_cum[o0 + i + 1] = acc
+                p_idx += 1
+            scales[s] = seg_len[s] / acc if acc > 0.0 else 1.0
+
+        return all_cum, scales, p0[:p_idx], p1[:p_idx], owner[:p_idx], t0[:p_idx]
 
 
 # ----------------------------------------------------------------------------
@@ -2496,5 +2539,197 @@ def classify_colors_fast(
         float(tolerance),
         int(alpha_threshold),
     )
+
+
+def network_flat_pieces_fast(
+    seg_xy: Sequence[np.ndarray],
+    seg_len: np.ndarray,
+) -> Tuple[List[np.ndarray], np.ndarray, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """Batched segment arc-lengths, scale factors, and flat straight pieces for ``add_new_roads``."""
+    n_seg = len(seg_xy)
+    if n_seg == 0:
+        empty2 = np.empty((0, 2), dtype=np.float64)
+        return [], np.empty(0, dtype=np.float64), (empty2, empty2, np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64))
+    counts = np.fromiter((len(a) for a in seg_xy), dtype=np.int64, count=n_seg)
+    offsets = np.empty(n_seg + 1, dtype=np.int64)
+    offsets[0] = 0
+    np.cumsum(counts, out=offsets[1:])
+    all_xy = np.ascontiguousarray(np.vstack(seg_xy), dtype=np.float64)
+    all_cum, scales, p0, p1, owner, t0 = _call_jit_safe(
+        "network_flat_pieces_numba",
+        network_flat_pieces_numba,
+        all_xy,
+        offsets,
+        np.ascontiguousarray(seg_len, dtype=np.float64),
+    )
+    cums = [all_cum[offsets[s]:offsets[s + 1]] for s in range(n_seg)]
+    return cums, scales, (p0, p1, owner, t0)
+
+
+def undirected_length_graph(G: Any) -> Any:
+    """Project a directed ``(Multi)DiGraph`` to an undirected ``(Multi)Graph`` carrying only ``length``.
+
+    Preserves the exact node order and ``G._adj`` edge-overwrite order of ``G.to_undirected()``
+    while avoiding ``copy.deepcopy`` on thousands of Shapely ``LineString`` geometries.
+    """
+    if not G.is_directed():
+        return G
+    import networkx as nx
+
+    if G.is_multigraph():
+        H = nx.MultiGraph()
+        H.add_nodes_from(G.nodes)
+        for u, nbrs in G._adj.items():
+            for v, keydict in nbrs.items():
+                for k, d in keydict.items():
+                    if "length" in d:
+                        H.add_edge(u, v, key=k, length=d["length"])
+                    else:
+                        H.add_edge(u, v, key=k)
+        return H
+    H_simple = nx.Graph()
+    H_simple.add_nodes_from(G.nodes)
+    for u, nbrs in G._adj.items():
+        for v, d in nbrs.items():
+            if "length" in d:
+                H_simple.add_edge(u, v, length=d["length"])
+            else:
+                H_simple.add_edge(u, v)
+    return H_simple
+
+
+def parse_kml_coordinates_fast(coord_text: str) -> List[List[float]]:
+    """C-accelerated KML ``<coordinates>`` block parser with 100% identical fallback."""
+    tokens = coord_text.split()
+    n_tok = len(tokens)
+    if n_tok == 0:
+        return []
+    first_commas = tokens[0].count(",")
+    if first_commas in (1, 2) and coord_text.count(",") == n_tok * first_commas:
+        cols = first_commas + 1
+        arr = np.fromstring(coord_text.replace(",", " "), dtype=np.float64, sep=" ")
+        if len(arr) == n_tok * cols:
+            return arr.reshape(n_tok, cols)[:, :2].tolist()
+    coords: List[List[float]] = []
+    for token in tokens:
+        parts = token.split(",")
+        if len(parts) >= 2:
+            try:
+                coords.append([float(parts[0]), float(parts[1])])
+            except ValueError:
+                continue
+    return coords
+
+
+# ----------------------------------------------------------------------------
+# Process-wide read-only memoization (bounded, mtime/identity safe)
+# ----------------------------------------------------------------------------
+_BUNDLED_GRAPH_CACHE: Dict[Tuple[Any, ...], Tuple[Any, str]] = {}
+_DEMO_NET_CACHE: Dict[Tuple[Any, ...], Tuple[Any, str, Any]] = {}
+_NET_COORD_CACHE: "Dict[Tuple[int, int, int], Tuple[Any, Tuple[str, ...], Tuple[str, ...]]]" = {}
+_MEMO_LOCK = threading.Lock()
+
+
+def cached_bundled_graph(
+    zip_path: Any,
+    max_bytes: int,
+    loader: Callable[[], Tuple[Optional[Any], str, Optional[str]]],
+) -> Tuple[Optional[Any], str, Optional[str]]:
+    """Memoize ``load_bundled_graph()`` keyed on resolved path, mtime_ns, file size, and byte cap."""
+    try:
+        st_info = os.stat(zip_path)
+        key = (os.path.abspath(os.fspath(zip_path)), st_info.st_mtime_ns, st_info.st_size, int(max_bytes))
+    except OSError:
+        return loader()
+    with _MEMO_LOCK:
+        hit = _BUNDLED_GRAPH_CACHE.get(key)
+    if hit is not None:
+        return hit[0], hit[1], None
+    graph, source, error = loader()
+    if graph is not None and error is None:
+        with _MEMO_LOCK:
+            if len(_BUNDLED_GRAPH_CACHE) >= 4:
+                _BUNDLED_GRAPH_CACHE.clear()
+            _BUNDLED_GRAPH_CACHE[key] = (graph, source)
+    return graph, source, error
+
+
+def cached_demo_network(
+    zip_path: Any,
+    max_bytes: int,
+    simplify_tol: float,
+    builder: Callable[[], Tuple[Optional[Any], str, Optional[str], Optional[Any]]],
+) -> Tuple[Optional[Any], str, Optional[str], Optional[Any]]:
+    """Memoize ``(graph, source, error, SegmentNetwork)`` for the immutable bundled Chiang Khong demo."""
+    try:
+        st_info = os.stat(zip_path)
+        key = (
+            os.path.abspath(os.fspath(zip_path)),
+            st_info.st_mtime_ns,
+            st_info.st_size,
+            int(max_bytes),
+            float(simplify_tol),
+        )
+    except OSError:
+        return builder()
+    with _MEMO_LOCK:
+        hit = _DEMO_NET_CACHE.get(key)
+    if hit is not None:
+        return hit[0], hit[1], None, hit[2]
+    graph, source, error, net = builder()
+    if graph is not None and net is not None and error is None:
+        with _MEMO_LOCK:
+            if len(_DEMO_NET_CACHE) >= 4:
+                _DEMO_NET_CACHE.clear()
+            _DEMO_NET_CACHE[key] = (graph, source, net)
+    return graph, source, error, net
+
+
+def cached_net_coord_jsons(
+    net: Any,
+    map_decimals: int = 5,
+    geo_decimals: int = 6,
+) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """Pre-serialize per-segment 5-dp flat ``[lat,lon,...]`` and 6-dp GeoJSON ``[[lon, lat], ...]`` strings once per ``SegmentNetwork``."""
+    import json
+
+    key = (id(net), int(map_decimals), int(geo_decimals))
+    with _MEMO_LOCK:
+        hit = _NET_COORD_CACHE.get(key)
+        if hit is not None and hit[0] is net:
+            return hit[1], hit[2]
+
+    seg_ll = net.seg_lonlat
+    n_seg = len(seg_ll)
+    if n_seg == 0:
+        return (), ()
+
+    counts = [len(p) for p in seg_ll]
+    stacked = np.vstack(seg_ll)
+    flat_latlon = np.round(stacked[:, ::-1], map_decimals).ravel().tolist()
+    geo_lonlat = np.round(stacked, geo_decimals).tolist()
+
+    dumps = json.dumps
+    flat_jsons: List[str] = []
+    geo_jsons: List[str] = []
+    pos_pt = 0
+    pos_fl = 0
+    append_f = flat_jsons.append
+    append_g = geo_jsons.append
+    for cnt in counts:
+        n2 = cnt * 2
+        append_f(dumps(flat_latlon[pos_fl:pos_fl + n2], separators=(",", ":")))
+        append_g(dumps(geo_lonlat[pos_pt:pos_pt + cnt]))
+        pos_fl += n2
+        pos_pt += cnt
+
+    res_flat = tuple(flat_jsons)
+    res_geo = tuple(geo_jsons)
+    with _MEMO_LOCK:
+        if len(_NET_COORD_CACHE) >= 8:
+            _NET_COORD_CACHE.clear()
+        _NET_COORD_CACHE[key] = (net, res_flat, res_geo)
+    return res_flat, res_geo
+
 
 
