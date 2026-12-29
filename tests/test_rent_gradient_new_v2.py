@@ -381,7 +381,7 @@ def test_layer_registry_is_consistent():
     assert set(v2.SHOW_KEYS) >= set(keys) | {"cityplan_opacity", "map_style_name"}
     # tile overlays sit below every vector layer, markers on top
     order = [layer.id for layer in v2.LAYERS]
-    assert order[:4] == ["traffic", "wms_population", "wms_cityplan", "wms_dol"] and order[-1] == "markers"
+    assert order[:5] == ["sentinel2", "traffic", "wms_population", "wms_cityplan", "wms_dol"] and order[-1] == "markers"
 
 
 def test_the_registry_keeps_the_old_vector_stacking_order():
