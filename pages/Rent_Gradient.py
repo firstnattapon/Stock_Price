@@ -117,7 +117,7 @@ LONGDO_WMS_URL: str = (
     f"https://ms.longdo.com/mapproxy/service?key={DEFAULT_CONFIG['LONGDO_KEY']}"
 )
 
-# --- Sentinel-2 L1C True Color (Date: Single + Date: Mosaic) ---
+# --- Sentinel-2 L2A True Color (Date: Single + Date: Mosaic) ---
 SENTINEL2_ESRI_URL: str = (
     "https://sentinel.arcgis.com/arcgis/rest/services/Sentinel2/ImageServer"
 )
@@ -127,9 +127,9 @@ SENTINEL2_CDSE_STAC_URL: str = "https://stac.dataspace.copernicus.eu/v1"
 SENTINEL2_CDSE_WMS_BASE: str = "https://sh.dataspace.copernicus.eu/ogc/wms"
 
 SENTINEL2_SOURCES: Dict[str, str] = {
-    "esri_l1c": "Sentinel-2 L1C (Esri · ฟรี ไม่ต้องใช้ Key · ~14 เดือนล่าสุด)",
-    "pc_l2a": "Sentinel-2 L2A (Planetary Computer · ฟรี · ย้อนหลังถึงปี 2016)",
-    "cdse_wms": "Copernicus Data Space WMS (L1C · ใช้ Instance ID ฟรี)",
+    "pc_l2a": "Sentinel-2 L2A (Planetary Computer · ฟรี · ข้อมูลล่าสุดตรง Copernicus · 2016–ปัจจุบัน)",
+    "cdse_wms": "Copernicus Data Space WMS (L2A · ใช้ Instance ID ฟรี)",
+    "esri_l1c": "Sentinel-2 L1C (Esri · ฟรี · ~14 เดือนล่าสุด · อาจอัปเดตช้ากว่า Copernicus)",
 }
 
 SENTINEL2_DATE_MODES: Dict[str, str] = {
@@ -742,12 +742,12 @@ class StateManager:
         K_TRAVEL_MODE: "drive",
         K_TIME_INTERVALS: [5],
         K_SHOW_SENTINEL2: False,
-        "sentinel2_source": "esri_l1c",
+        "sentinel2_source": "pc_l2a",
         "sentinel2_date_mode": "single",
         "sentinel2_date": "",
         "sentinel2_mosaic_from": "",
         "sentinel2_mosaic_to": "",
-        "sentinel2_cloud_max": 30,
+        "sentinel2_cloud_max": 100,
         "sentinel2_mosaic_order": "least_cc",
         "sentinel2_opacity": 1.0,
         "sentinel2_cdse_instance_id": "",
@@ -6631,7 +6631,7 @@ def _sentinel2_config(show: Dict[str, Any], today: Optional[date] = None) -> Dic
     """Normalize Sentinel-2 display options from ``ctx.show`` into one validated dict."""
     source = show.get("sentinel2_source")
     if source not in SENTINEL2_SOURCES:
-        source = "esri_l1c"
+        source = "pc_l2a"
     date_mode = show.get("sentinel2_date_mode")
     if date_mode not in SENTINEL2_DATE_MODES:
         date_mode = "single"
@@ -6639,8 +6639,8 @@ def _sentinel2_config(show: Dict[str, Any], today: Optional[date] = None) -> Dic
     mosaic_from, mosaic_to = _sentinel2_effective_range(
         show.get("sentinel2_mosaic_from"), show.get("sentinel2_mosaic_to"), today=today
     )
-    raw_cc = show.get("sentinel2_cloud_max", 30)
-    cloud_max = int(min(100, max(0, round(float(raw_cc))))) if _is_number(raw_cc) else 30
+    raw_cc = show.get("sentinel2_cloud_max", 100)
+    cloud_max = int(min(100, max(0, round(float(raw_cc))))) if _is_number(raw_cc) else 100
     mosaic_order = show.get("sentinel2_mosaic_order")
     if mosaic_order not in SENTINEL2_MOSAIC_ORDERS:
         mosaic_order = "least_cc"
@@ -6682,6 +6682,7 @@ def build_sentinel2_esri_params(cfg: Dict[str, Any], today: Optional[date] = Non
         "renderingRule": json.dumps(SENTINEL2_ESRI_TRUE_COLOR_RULE, separators=(",", ":")),
     }
     cc_frac = round(cfg["cloud_max"] / 100.0, 4)
+    cc_where = "category = 1" if cfg["cloud_max"] >= 100 else f"category = 1 AND cloudcover <= {cc_frac}"
     if cfg["date_mode"] == "single":
         if cfg["scene_oid"] is not None and cfg["single_date"] is not None:
             mosaic_rule: Dict[str, Any] = {
@@ -6707,7 +6708,7 @@ def build_sentinel2_esri_params(cfg: Dict[str, Any], today: Optional[date] = Non
             params["time"] = f"{t0},{t1}"
             mosaic_rule = {
                 "mosaicMethod": "esriMosaicAttribute",
-                "where": f"category = 1 AND cloudcover <= {cc_frac}",
+                "where": cc_where,
                 "sortField": "acquisitiondate",
                 "ascending": False,
                 "mosaicOperation": "MT_FIRST",
@@ -6715,7 +6716,7 @@ def build_sentinel2_esri_params(cfg: Dict[str, Any], today: Optional[date] = Non
     else:
         t0, t1 = _sentinel2_time_bounds_ms(cfg["mosaic_from"], cfg["mosaic_to"])
         params["time"] = f"{t0},{t1}"
-        where = f"category = 1 AND cloudcover <= {cc_frac}"
+        where = cc_where
         order = cfg["mosaic_order"]
         if order == "most_recent":
             mosaic_rule = {
@@ -6748,13 +6749,14 @@ def build_sentinel2_esri_params(cfg: Dict[str, Any], today: Optional[date] = Non
 
 
 def build_copernicus_browser_url(lat: float, lon: float, cfg: Dict[str, Any], zoom: int = 15) -> str:
-    """Build a Copernicus Browser deep link for Sentinel-2 L1C True Color (per official deep-linking spec)."""
+    """Build a Copernicus Browser deep link for Sentinel-2 True Color (per official deep-linking spec)."""
     priority_map = {"least_cc": "leastCC", "most_recent": "mostRecent", "least_recent": "leastRecent"}
+    dataset_id = "S2_L1C_CDAS" if cfg["source"] == "esri_l1c" else "S2_L2A_CDAS"
     params: Dict[str, Any] = {
         "zoom": int(zoom),
         "lat": f"{float(lat):.5f}",
         "lng": f"{float(lon):.5f}",
-        "datasetId": "S2_L1C_CDAS",
+        "datasetId": dataset_id,
         "layerId": "1_TRUE_COLOR",
         "cloudCoverage": int(cfg["cloud_max"]),
     }
@@ -6847,152 +6849,140 @@ class _ArcGISImageTileLayer(folium.map.Layer):
 
 
 @st.cache_data(show_spinner=False, ttl=1800, max_entries=32)
-def _fetch_sentinel2_scenes(
+def _fetch_sentinel2_scenes_cached(
     source: str, lat_round: float, lon_round: float, cloud_max: int
 ) -> List[Dict[str, Any]]:
-    """Query recent Sentinel-2 acquisition dates at ``(lat_round, lon_round)`` for the Single-date picker."""
+    """Query recent Sentinel-2 acquisition dates at ``(lat_round, lon_round)`` for the Single-date picker.
+
+    Raises on HTTP/network errors so transient failures are never cached by ``st.cache_data``.
+    """
     scenes_by_date: Dict[str, Dict[str, Any]] = {}
-    try:
-        if source == "esri_l1c":
-            cc_frac = round(max(0, min(100, int(cloud_max))) / 100.0, 4)
-            for where in (f"category = 1 AND cloudcover <= {cc_frac}", "category = 1"):
-                params = {
-                    "geometry": json.dumps({"x": lon_round, "y": lat_round, "spatialReference": {"wkid": 4326}}),
-                    "geometryType": "esriGeometryPoint",
-                    "spatialRel": "esriSpatialRelIntersects",
-                    "where": where,
-                    "outFields": "objectid,acquisitiondate,cloudcover,productname",
-                    "orderByFields": "acquisitiondate DESC",
-                    "resultRecordCount": "40",
-                    "returnGeometry": "false",
-                    "f": "json",
-                }
-                resp = requests.get(f"{SENTINEL2_ESRI_URL}/query", params=params, timeout=6)
-                if resp.status_code != 200:
-                    continue
-                feats = resp.json().get("features") or []
-                for feat in feats:
-                    attrs = feat.get("attributes") or {}
-                    ad = attrs.get("acquisitiondate")
-                    if ad is None:
-                        continue
-                    d_str = datetime.fromtimestamp(float(ad) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
-                    cc_pct = round(float(attrs.get("cloudcover") or 0.0) * 100.0, 1)
-                    oid = attrs.get("objectid")
-                    prev = scenes_by_date.get(d_str)
-                    if prev is None or cc_pct < prev["cloud"]:
-                        scenes_by_date[d_str] = {
-                            "date": d_str,
-                            "cloud": cc_pct,
-                            "id": str(attrs.get("productname") or oid or d_str),
-                            "oid": int(oid) if isinstance(oid, (int, float)) else None,
-                        }
-                if scenes_by_date:
-                    break
-        else:
-            stac_url = f"{SENTINEL2_PC_STAC_URL}/search" if source == "pc_l2a" else f"{SENTINEL2_CDSE_STAC_URL}/search"
-            collection = "sentinel-2-l2a" if source == "pc_l2a" else "sentinel-2-l1c"
-            end_d = datetime.now(timezone.utc).date()
-            start_d = end_d - timedelta(days=365)
-            body = {
-                "collections": [collection],
-                "bbox": [lon_round - 0.02, lat_round - 0.02, lon_round + 0.02, lat_round + 0.02],
-                "datetime": f"{start_d.isoformat()}T00:00:00Z/{end_d.isoformat()}T23:59:59Z",
-                "limit": 60,
+    if source == "esri_l1c":
+        cc_frac = round(max(0, min(100, int(cloud_max))) / 100.0, 4)
+        where_list = (
+            ("category = 1",)
+            if int(cloud_max) >= 100
+            else (f"category = 1 AND cloudcover <= {cc_frac}", "category = 1")
+        )
+        got_ok = False
+        for where in where_list:
+            params = {
+                "geometry": json.dumps({"x": lon_round, "y": lat_round, "spatialReference": {"wkid": 4326}}),
+                "geometryType": "esriGeometryPoint",
+                "spatialRel": "esriSpatialRelIntersects",
+                "where": where,
+                "outFields": "objectid,acquisitiondate,cloudcover,productname",
+                "orderByFields": "acquisitiondate DESC",
+                "resultRecordCount": "40",
+                "returnGeometry": "false",
+                "f": "json",
             }
-            resp = requests.post(stac_url, json=body, timeout=6)
-            if resp.status_code == 200:
-                feats = resp.json().get("features") or []
-                for feat in feats:
-                    props = feat.get("properties") or {}
-                    dt_raw = str(props.get("datetime") or "")
-                    if len(dt_raw) < 10:
-                        continue
-                    d_str = dt_raw[:10]
-                    cc_pct = round(float(props.get("eo:cloud_cover") or 0.0), 1)
-                    prev = scenes_by_date.get(d_str)
-                    if prev is None or cc_pct < prev["cloud"]:
-                        scenes_by_date[d_str] = {
-                            "date": d_str,
-                            "cloud": cc_pct,
-                            "id": str(feat.get("id") or d_str),
-                            "oid": None,
-                        }
-    except Exception:
-        return []
-    ordered = sorted(scenes_by_date.values(), key=lambda row: row["date"], reverse=True)
+            resp = requests.get(f"{SENTINEL2_ESRI_URL}/query", params=params, timeout=10)
+            if resp.status_code != 200:
+                continue
+            got_ok = True
+            feats = resp.json().get("features") or []
+            for feat in feats:
+                attrs = feat.get("attributes") or {}
+                ad = attrs.get("acquisitiondate")
+                if ad is None:
+                    continue
+                d_str = datetime.fromtimestamp(float(ad) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+                cc_pct = round(float(attrs.get("cloudcover") or 0.0) * 100.0, 1)
+                oid = attrs.get("objectid")
+                prev = scenes_by_date.get(d_str)
+                if prev is None or cc_pct < prev["cloud"]:
+                    scenes_by_date[d_str] = {
+                        "date": d_str,
+                        "cloud": cc_pct,
+                        "id": str(attrs.get("productname") or oid or d_str),
+                        "oid": int(oid) if isinstance(oid, (int, float)) else None,
+                    }
+            if scenes_by_date:
+                break
+        if not got_ok:
+            raise RuntimeError("Esri Sentinel-2 query failed")
+        ordered = sorted(scenes_by_date.values(), key=lambda row: row["date"], reverse=True)
+        return ordered[:30]
+
+    stac_url = f"{SENTINEL2_PC_STAC_URL}/search" if source == "pc_l2a" else f"{SENTINEL2_CDSE_STAC_URL}/search"
+    collection = "sentinel-2-l2a"
+    end_d = datetime.now(timezone.utc).date()
+    start_d = end_d - timedelta(days=365)
+    body = {
+        "collections": [collection],
+        "intersects": {"type": "Point", "coordinates": [lon_round, lat_round]},
+        "datetime": f"{start_d.isoformat()}T00:00:00Z/{end_d.isoformat()}T23:59:59Z",
+        "sortby": [{"field": "properties.datetime", "direction": "desc"}],
+        "limit": 100,
+    }
+    resp = requests.post(stac_url, json=body, timeout=15)
+    if resp.status_code != 200:
+        raise RuntimeError(f"STAC query failed: HTTP {resp.status_code}")
+    feats = resp.json().get("features") or []
+    for feat in feats:
+        props = feat.get("properties") or {}
+        dt_raw = str(props.get("datetime") or "")
+        if len(dt_raw) < 10:
+            continue
+        d_str = dt_raw[:10]
+        cc_pct = round(float(props.get("eo:cloud_cover") or 0.0), 1)
+        prev = scenes_by_date.get(d_str)
+        if prev is None or cc_pct < prev["cloud"]:
+            scenes_by_date[d_str] = {
+                "date": d_str,
+                "cloud": cc_pct,
+                "id": str(feat.get("id") or d_str),
+                "oid": None,
+            }
+    ordered_all = sorted(scenes_by_date.values(), key=lambda row: row["date"], reverse=True)
+    cc_limit = int(cloud_max)
+    if 0 <= cc_limit < 100:
+        filtered = [row for row in ordered_all if row["cloud"] <= cc_limit]
+        ordered = filtered if filtered else ordered_all
+    else:
+        ordered = ordered_all
     return ordered[:30]
 
 
-@st.cache_data(show_spinner=False, ttl=1800, max_entries=32)
-def _pc_find_single_item(
-    lat_round: float, lon_round: float, date_str: str, cloud_max: int
-) -> Optional[Dict[str, Any]]:
-    """Find the best Planetary Computer Sentinel-2 L2A STAC item for a Single date (or latest pass)."""
-    if date_str:
-        dt_filter = f"{date_str}T00:00:00Z/{date_str}T23:59:59Z"
-    else:
-        end_d = datetime.now(timezone.utc).date()
-        start_d = end_d - timedelta(days=90)
-        dt_filter = f"{start_d.isoformat()}T00:00:00Z/{end_d.isoformat()}T23:59:59Z"
-    body: Dict[str, Any] = {
-        "collections": ["sentinel-2-l2a"],
-        "bbox": [lon_round - 0.02, lat_round - 0.02, lon_round + 0.02, lat_round + 0.02],
-        "datetime": dt_filter,
-        "limit": 30,
-    }
-    if not date_str:
-        body["query"] = {"eo:cloud_cover": {"lte": int(cloud_max)}}
-    resp = requests.post(f"{SENTINEL2_PC_STAC_URL}/search", json=body, timeout=12)
-    resp.raise_for_status()
-    feats = resp.json().get("features") or []
-    if not feats and not date_str:
-        body.pop("query", None)
-        resp = requests.post(f"{SENTINEL2_PC_STAC_URL}/search", json=body, timeout=12)
-        resp.raise_for_status()
-        feats = resp.json().get("features") or []
-    if not feats:
-        return None
-    if date_str:
-        best = min(feats, key=lambda f: float((f.get("properties") or {}).get("eo:cloud_cover", 100.0)))
-    else:
-        best = max(feats, key=lambda f: str((f.get("properties") or {}).get("datetime", "")))
-    props = best.get("properties") or {}
-    return {
-        "id": best["id"],
-        "date": str(props.get("datetime", ""))[:10],
-        "cloud": round(float(props.get("eo:cloud_cover") or 0.0), 1),
-    }
+def _fetch_sentinel2_scenes(
+    source: str, lat_round: float, lon_round: float, cloud_max: int
+) -> List[Dict[str, Any]]:
+    """Safe wrapper around :func:`_fetch_sentinel2_scenes_cached` returning ``[]`` on failure."""
+    try:
+        return _fetch_sentinel2_scenes_cached(source, lat_round, lon_round, cloud_max)
+    except Exception:
+        return []
 
 
 @st.cache_data(show_spinner=False, ttl=1800, max_entries=32)
-def _pc_register_mosaic(from_str: str, to_str: str, cloud_max: int, mosaic_order: str) -> str:
+def _pc_register_mosaic(from_str: str, to_str: str, cloud_max: Optional[int], mosaic_order: str) -> str:
     """Register a Planetary Computer CQL2 mosaic search and return its ``searchid``."""
     sort_map = {
         "least_cc": [{"field": "properties.eo:cloud_cover", "direction": "asc"}],
         "most_recent": [{"field": "properties.datetime", "direction": "desc"}],
         "least_recent": [{"field": "properties.datetime", "direction": "asc"}],
     }
-    payload = {
-        "filter-lang": "cql2-json",
-        "filter": {
-            "op": "and",
+    filter_args: List[Dict[str, Any]] = [
+        {"op": "=", "args": [{"property": "collection"}, "sentinel-2-l2a"]},
+        {
+            "op": "t_intersects",
             "args": [
-                {"op": "=", "args": [{"property": "collection"}, "sentinel-2-l2a"]},
-                {
-                    "op": "t_intersects",
-                    "args": [
-                        {"property": "datetime"},
-                        {"interval": [f"{from_str}T00:00:00Z", f"{to_str}T23:59:59Z"]},
-                    ],
-                },
-                {"op": "<=", "args": [{"property": "eo:cloud_cover"}, int(cloud_max)]},
+                {"property": "datetime"},
+                {"interval": [f"{from_str}T00:00:00Z", f"{to_str}T23:59:59Z"]},
             ],
         },
+    ]
+    if cloud_max is not None and int(cloud_max) < 100:
+        filter_args.append({"op": "<=", "args": [{"property": "eo:cloud_cover"}, int(cloud_max)]})
+    payload = {
+        "filter-lang": "cql2-json",
+        "filter": {"op": "and", "args": filter_args},
         "sortby": sort_map.get(mosaic_order, sort_map["least_cc"]),
     }
-    resp = requests.post(f"{SENTINEL2_PC_DATA_URL}/mosaic/register", json=payload, timeout=12)
-    resp.raise_for_status()
+    resp = requests.post(f"{SENTINEL2_PC_DATA_URL}/mosaic/register", json=payload, timeout=15)
+    if resp.status_code != 200:
+        raise RuntimeError(f"Planetary Computer mosaic/register failed: HTTP {resp.status_code}")
     search_id = resp.json().get("searchid")
     if not search_id:
         raise RuntimeError("Planetary Computer mosaic/register did not return a searchid")
@@ -7000,10 +6990,10 @@ def _pc_register_mosaic(from_str: str, to_str: str, cloud_max: int, mosaic_order
 
 
 def draw_sentinel2(ctx: Ctx) -> Any:
-    """Sentinel-2 L1C True Color overlay supporting Date: Single and Date: Mosaic."""
+    """Sentinel-2 True Color overlay supporting Date: Single and Date: Mosaic."""
     cfg = _sentinel2_config(ctx.show)
     source = cfg["source"]
-    layer_name = "Sentinel-2 L1C True Color"
+    layer_name = "Sentinel-2 L1C True Color" if source == "esri_l1c" else "Sentinel-2 L2A True Color"
 
     if source == "esri_l1c":
         params = build_sentinel2_esri_params(cfg)
@@ -7025,21 +7015,24 @@ def draw_sentinel2(ctx: Ctx) -> Any:
         if not instance_id:
             raise ValueError(
                 "ยังไม่ได้ใส่ Copernicus Data Space WMS Instance ID — วาง Instance ID ในตัวเลือกชั้นนี้ "
-                "หรือเปลี่ยนแหล่งข้อมูลเป็น Esri L1C / Planetary Computer (ไม่ต้องใช้ Key)"
+                "หรือเปลี่ยนแหล่งข้อมูลเป็น Planetary Computer L2A (ไม่ต้องใช้ Key)"
             )
         priority_map = {"least_cc": "leastCC", "most_recent": "mostRecent", "least_recent": "leastRecent"}
         if cfg["date_mode"] == "single":
             if cfg["single_date"] is not None:
                 ds = cfg["single_date"].isoformat()
                 time_param = f"{ds}/{ds}"
+                maxcc_param = "100"
             else:
                 end_d = datetime.now(timezone.utc).date()
                 start_d = max(SENTINEL2_MIN_DATE, end_d - timedelta(days=90))
                 time_param = f"{start_d.isoformat()}/{end_d.isoformat()}"
+                maxcc_param = str(cfg["cloud_max"])
             priority_param = "mostRecent"
         else:
             time_param = f"{cfg['mosaic_from'].isoformat()}/{cfg['mosaic_to'].isoformat()}"
             priority_param = priority_map.get(cfg["mosaic_order"], "leastCC")
+            maxcc_param = str(cfg["cloud_max"])
         wms = folium.WmsTileLayer(
             url=f"{SENTINEL2_CDSE_WMS_BASE}/{instance_id}",
             layers=cfg["cdse_layer"],
@@ -7047,7 +7040,7 @@ def draw_sentinel2(ctx: Ctx) -> Any:
             fmt="image/png",
             transparent=True,
             version="1.1.1",
-            attr="Sentinel-2 L1C / Copernicus Data Space Ecosystem",
+            attr="Sentinel-2 L2A / Copernicus Data Space Ecosystem",
             show=True,
             opacity=cfg["opacity"],
             max_native_zoom=15,
@@ -7055,38 +7048,41 @@ def draw_sentinel2(ctx: Ctx) -> Any:
         )
         wms.options.update({
             "TIME": time_param,
-            "MAXCC": str(cfg["cloud_max"]),
+            "MAXCC": maxcc_param,
             "PRIORITY": priority_param,
             "SHOWLOGO": "false",
         })
         return wms
 
-    # Planetary Computer (Sentinel-2 L2A True Color 10m, full archive 2016–present, keyless)
-    lat_r, lon_r = round(float(ctx.center[0]), 2), round(float(ctx.center[1]), 2)
+    # Planetary Computer (Sentinel-2 L2A True Color 10m, full archive 2016–present, keyless).
+    # Use /mosaic/ for both Single and Mosaic modes so panning outside ctx.center's MGRS tile
+    # and datastrip splits on the same date stitch seamlessly.
     if cfg["date_mode"] == "single":
-        item = _pc_find_single_item(lat_r, lon_r, cfg["single_date_str"], cfg["cloud_max"])
-        if item is None:
-            hint = f"วันที่ {cfg['single_date_str']}" if cfg["single_date_str"] else "ช่วง 90 วันล่าสุด"
-            raise ValueError(f"ไม่พบภาพ Sentinel-2 สำหรับ{hint} บริเวณนี้ — ลองเลือกวันอื่นหรือสลับเป็น Date: Mosaic")
-        tiles_url = (
-            f"{SENTINEL2_PC_DATA_URL}/item/tiles/WebMercatorQuad/{{z}}/{{x}}/{{y}}@1x?"
-            f"{urlencode({'collection': 'sentinel-2-l2a', 'item': item['id'], 'assets': 'visual', 'asset_bidx': 'visual|1,2,3', 'nodata': '0', 'format': 'png'})}"
-        )
+        if cfg["single_date"] is not None:
+            ds = cfg["single_date"].isoformat()
+            search_id = _pc_register_mosaic(ds, ds, None, "least_cc")
+        else:
+            end_d = datetime.now(timezone.utc).date()
+            start_d = max(SENTINEL2_MIN_DATE, end_d - timedelta(days=90))
+            cc_filter = cfg["cloud_max"] if cfg["cloud_max"] < 100 else None
+            search_id = _pc_register_mosaic(start_d.isoformat(), end_d.isoformat(), cc_filter, "most_recent")
     else:
+        cc_filter = cfg["cloud_max"] if cfg["cloud_max"] < 100 else None
         search_id = _pc_register_mosaic(
-            cfg["mosaic_from"].isoformat(), cfg["mosaic_to"].isoformat(), cfg["cloud_max"], cfg["mosaic_order"]
+            cfg["mosaic_from"].isoformat(), cfg["mosaic_to"].isoformat(), cc_filter, cfg["mosaic_order"]
         )
-        tiles_url = (
-            f"{SENTINEL2_PC_DATA_URL}/mosaic/{search_id}/tiles/WebMercatorQuad/{{z}}/{{x}}/{{y}}@1x?"
-            f"{urlencode({'collection': 'sentinel-2-l2a', 'assets': 'visual', 'asset_bidx': 'visual|1,2,3', 'nodata': '0', 'format': 'png'})}"
-        )
+    tiles_url = (
+        f"{SENTINEL2_PC_DATA_URL}/mosaic/{search_id}/tiles/WebMercatorQuad/{{z}}/{{x}}/{{y}}@1x?"
+        f"{urlencode({'collection': 'sentinel-2-l2a', 'assets': 'visual', 'asset_bidx': 'visual|1,2,3', 'nodata': '0', 'format': 'png'})}"
+    )
     return folium.TileLayer(
         tiles=tiles_url,
-        attr="Sentinel-2 True Color / Microsoft Planetary Computer",
+        attr="Sentinel-2 L2A True Color / Microsoft Planetary Computer",
         name=layer_name,
         overlay=True,
         show=True,
         opacity=cfg["opacity"],
+        min_zoom=9,
         max_native_zoom=15,
         max_zoom=20,
     )
@@ -7458,14 +7454,14 @@ def legend_rent_rings(ctx: Ctx) -> str:
 
 def legend_sentinel2(ctx: Ctx) -> str:
     cfg = _sentinel2_config(ctx.show)
-    title = "🛰️ Sentinel-2 L2A True Color" if cfg["source"] == "pc_l2a" else "🛰️ Sentinel-2 L1C True Color"
+    title = "🛰️ Sentinel-2 L1C True Color" if cfg["source"] == "esri_l1c" else "🛰️ Sentinel-2 L2A True Color"
     if cfg["date_mode"] == "mosaic":
         mode_text = f"Mosaic · {cfg['mosaic_from'].isoformat()} → {cfg['mosaic_to'].isoformat()}"
     elif cfg["single_date"] is not None:
         mode_text = f"Single · {cfg['single_date'].isoformat()}"
     else:
         mode_text = "Single · ล่าสุดอัตโนมัติ"
-    src_short = {"esri_l1c": "Esri L1C", "pc_l2a": "Planetary Computer", "cdse_wms": "Copernicus WMS"}[cfg["source"]]
+    src_short = {"pc_l2a": "Planetary Computer L2A", "cdse_wms": "Copernicus WMS", "esri_l1c": "Esri L1C"}[cfg["source"]]
     return (
         f'<div style="font-weight:600; margin-bottom:2px;">{title}</div>'
         f'<div class="rg-muted">{escape(mode_text)}</div>'
@@ -7480,7 +7476,7 @@ def _on_s2_single_date_change() -> None:
         iso = parsed.isoformat()
         st.session_state["sentinel2_date"] = iso
         st.session_state["sentinel2_scene_oid"] = None
-        st.session_state["_s2_single_date_synced"] = iso
+        st.session_state["_s2_single_date_synced"] = (iso, iso)
 
 
 def _on_s2_scene_pick(scene_oids: Dict[str, Optional[int]]) -> None:
@@ -7496,7 +7492,7 @@ def _on_s2_scene_pick(scene_oids: Dict[str, Optional[int]]) -> None:
             st.session_state["sentinel2_date"] = iso
             st.session_state["sentinel2_scene_oid"] = scene_oids.get(iso)
             st.session_state["_s2_single_date_w"] = parsed
-            st.session_state["_s2_single_date_synced"] = iso
+            st.session_state["_s2_single_date_synced"] = (iso, iso)
 
 
 def _reset_s2_single_auto() -> None:
@@ -7555,12 +7551,13 @@ def _options_sentinel2(ctx: Ctx, locked: bool) -> None:
             _parse_iso_date(latest_scene["date"]) if latest_scene else None
         ) or today_utc
         display_date = cfg["single_date"] or fallback_date
+        sync_token = (cfg["single_date_str"], display_date.isoformat())
         if (
             "_s2_single_date_w" not in st.session_state
-            or st.session_state.get("_s2_single_date_synced") != cfg["single_date_str"]
+            or st.session_state.get("_s2_single_date_synced") != sync_token
         ):
             st.session_state["_s2_single_date_w"] = display_date
-            st.session_state["_s2_single_date_synced"] = cfg["single_date_str"]
+            st.session_state["_s2_single_date_synced"] = sync_token
 
         if scenes:
             pick_options = ["__auto__"] + [s["date"] for s in scenes]
@@ -7605,8 +7602,8 @@ def _options_sentinel2(ctx: Ctx, locked: bool) -> None:
         if cfg["single_date_str"]:
             if scenes and cfg["single_date_str"] not in scene_map:
                 st.caption(
-                    f"⚠️ วันที่ {cfg['single_date_str']} ไม่พบในรายการรอบผ่านล่าสุด — "
-                    "เลือกวันที่มีภาพจริงจากรายการด้านบนได้"
+                    f"⚠️ วันที่ {cfg['single_date_str']} ไม่พบรอบผ่านที่จุดศูนย์กลางแผนที่ "
+                    "(หากเลื่อนไปยังพื้นที่ที่ดาวเทียมผ่านในวันนั้น ภาพจะโหลดตามปกติ)"
                 )
             st.button(
                 "✨ กลับไปใช้วันล่าสุดอัตโนมัติ",
@@ -8119,9 +8116,9 @@ def _options_road_scenario(ctx: Ctx, locked: bool) -> None:
 # ------------------------------------------------------------------ the registry (bottom → top)
 LAYERS: Tuple[Layer, ...] = (
     # tile overlays first: the browser always paints tiles below vector layers
-    Layer("sentinel2", "Sentinel-2 L1C True Color", "บริบท & overlay", draw_sentinel2, _always,
-          show_key="show_sentinel2", label="🛰️ ดาวเทียม Sentinel-2 L1C True Color",
-          hint="ภาพดาวเทียม Sentinel-2 เลือกเวลาได้ (Date: Single / Date: Mosaic)",
+    Layer("sentinel2", "Sentinel-2 L2A True Color", "บริบท & overlay", draw_sentinel2, _always,
+          show_key="show_sentinel2", label="🛰️ ดาวเทียม Sentinel-2 L2A True Color",
+          hint="ภาพดาวเทียม Sentinel-2 L2A ตรงกับ Copernicus Browser เลือกเวลาได้ (Date: Single / Date: Mosaic)",
           legend=legend_sentinel2, legend_rank=70, options=_options_sentinel2, panel_rank=10),
     Layer("traffic", "Google Traffic", "บริบท & overlay", draw_traffic, _always, show_key="show_traffic",
           label="🚦 การจราจร (Google Traffic)"),
