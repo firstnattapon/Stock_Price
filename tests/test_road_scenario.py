@@ -476,3 +476,200 @@ def test_page_simulates_a_new_road_from_the_suggestion_and_clears_it(monkeypatch
     assert at.session_state[rg.SS_SCENARIO] is not None                 # a typo keeps the last good scenario
     next(b for b in at.button if b.label == "ล้างผล").click().run()
     assert rg.SS_SCENARIO not in at.session_state and not at.exception
+
+
+def test_default_new_roads_matches_requested_coordinates_and_initializes(monkeypatch):
+    expected_points = [
+        (20.215233911480343, 100.40429594542786),
+        (20.215916273112096, 100.39841146429396),
+        (20.217549314091656, 100.39587101228726),
+        (20.218824691179805, 100.39528653955799),
+        (20.277842936467007, 100.38390795307818),
+        (20.281313026316578, 100.38558854791548),
+        (20.28375686854999, 100.39401264402315),
+    ]
+    assert rg.StateManager._DEFAULTS["ss_new_roads"] == rg.DEFAULT_NEW_ROADS
+    parsed = rg.parse_new_roads(rg.DEFAULT_NEW_ROADS)
+    assert len(parsed) == 1 and parsed[0]["points"] == expected_points
+
+    state = {}
+    monkeypatch.setattr(rg.st, "session_state", state)
+    monkeypatch.setattr(rg, "_remote_payload", lambda: None)
+    rg.StateManager.initialize()
+    assert state["ss_new_roads"] == rg.DEFAULT_NEW_ROADS
+
+
+@pytest.mark.parametrize("color_mode", ["score", "delta"])
+def test_min_score_filter_applies_to_road_scenario_without_rescaling(monkeypatch, color_mode):
+    import folium
+
+    # Use a 6x6 grid with a diagonal shortcut so scores span 0..100 cleanly
+    state = make_state(monkeypatch)
+    g = helpers.grid_graph(6, seed=2)
+    net = rg.build_segment_network(g)
+    base = analyse(net, radii=(300.0, None))
+    p_a = (float(g.nodes[(0, 0)]["y"]), float(g.nodes[(0, 0)]["x"]))
+    p_b = (float(g.nodes[(5, 5)]["y"]), float(g.nodes[(5, 5)]["x"]))
+    scenario = rg.add_new_roads(net, [{"name": "ทางลัด", "points": [p_a, p_b]}], snap_m=10)
+    after = analyse(scenario.net, radii=(300.0, None))
+    state.update({
+        rg.SS_NET: net, rg.SS_RESULT: base, rg.SS_MASK: everything(net), rg.SS_META: {"source": "test"},
+        rg.SS_SCENARIO: {"scenario": scenario, "result": after, "mask": everything(scenario.net),
+                           "base_result": base},
+        "ss_scn_color": color_mode, "ss_min_score": 0,
+    })
+
+    ctx_0 = rg.build_ctx()
+    p_0 = rg.scenario_payload(ctx_0)
+    rows_0 = rows(p_0)
+    new_rows_0 = rows(p_0, "new_json")
+    assert len(rows_0) == net.n_segments and len(new_rows_0) == int(scenario.is_new.sum())
+
+    # Choose a threshold strictly below max(score_after) so some existing segments remain and some are filtered out
+    threshold = 75
+    state["ss_min_score"] = threshold
+    ctx_f = rg.build_ctx()
+    calls = []
+    real_cmp = rg.compare_scenario
+    monkeypatch.setattr(rg, "compare_scenario", lambda *a, **k: calls.append(1) or real_cmp(*a, **k))
+    p_f = rg.scenario_payload(ctx_f)
+    assert calls == []                                       # two-tier cache: filter slider never reruns compare_scenario
+
+    cmp = p_0["cmp"]
+    assert np.array_equal(p_f["cmp"]["score_after"], cmp["score_after"], equal_nan=True)
+    expected_old = rg.ss_score_mask(ctx_0.ss.mask, cmp["score_after"], threshold)
+    expected_new = rg.ss_score_mask(scenario.is_new, cmp["score_after_all"], threshold)
+    assert np.array_equal(p_f["shown_mask"], expected_old)
+    assert np.array_equal(p_f["new_shown_mask"], expected_new)
+
+    rows_f = rows(p_f)
+    assert 0 < len(rows_f) < len(rows_0)
+    assert len(rows_f) == int(expected_old.sum())
+    # Kept segments keep their exact original post-road colours and scores (no rescaling!)
+    kept_idx = np.flatnonzero(expected_old).tolist()
+    assert [r[0] for r in rows_f] == [rows_0[i][0] for i in kept_idx]
+    assert [r[2][1] for r in rows_f] == [rows_0[i][2][1] for i in kept_idx]
+    assert all(float(cmp["score_after"][i]) >= threshold for i in kept_idx)
+
+    # New road segments obey the threshold too (unless ss_scn_always_show_new is enabled)
+    new_rows_f = rows(p_f, "new_json")
+    assert len(new_rows_f) == int(expected_new.sum())
+    if color_mode == "score":
+        assert len(rows(p_f, "casing_json")) == len(new_rows_f)
+    else:
+        assert rows(p_f, "casing_json") == []
+
+    # Legend reports the filter range & segment counts
+    legend_html = rg.legend_road_scenario(ctx_f)
+    assert f"กรองคะแนนหลังตัดถนน {threshold}–100 (ลบ 0–{threshold - 1})" in legend_html
+    assert f"ถนนเดิม {int(expected_old.sum()):,}/{net.n_segments:,}" in legend_html
+
+    # Setting threshold to 100 when new roads score < 100 hides both new roads and orphan junction markers
+    state["ss_min_score"] = 100
+    ctx_100 = rg.build_ctx()
+    p_100 = rg.scenario_payload(ctx_100)
+    expected_new_100 = rg.ss_score_mask(scenario.is_new, cmp["score_after_all"], 100)
+    if not expected_new_100.any():
+        assert len(p_100["junctions"]) == 0
+        group_100 = rg.draw_road_scenario(ctx_100)
+        markers = [c for c in group_100._children.values() if isinstance(c, folium.CircleMarker)]
+        assert markers == []
+
+    # Enabling ss_scn_always_show_new keeps all new roads and junctions even at 100%
+    state["ss_scn_always_show_new"] = True
+    ctx_keep_new = rg.build_ctx()
+    p_keep_new = rg.scenario_payload(ctx_keep_new)
+    assert len(rows(p_keep_new, "new_json")) == int(scenario.is_new.sum())
+    assert len(p_keep_new["junctions"]) == len(scenario.junctions)
+    assert "(แสดงเสมอ)" in rg.legend_road_scenario(ctx_keep_new)
+
+
+def test_ss_scn_always_show_new_persists_and_validates(monkeypatch):
+    state = make_state(monkeypatch)
+    assert state["ss_scn_always_show_new"] is False
+    assert "ss_scn_always_show_new" in rg.SESSION_KEYS_TO_SAVE
+    assert "ss_scn_always_show_new" in rg.KEEP_ALIVE_KEYS
+    assert "ss_scn_always_show_new" in rg.SHOW_KEYS
+
+    state["ss_scn_always_show_new"] = True
+    exported = rg.json.loads(rg.StateManager.export_config())
+    assert exported["settings"]["ss_scn_always_show_new"] is True
+    state["ss_scn_always_show_new"] = False
+    assert rg.StateManager.import_config(exported) == []
+    assert state["ss_scn_always_show_new"] is True
+    skipped = rg.StateManager.import_config({"settings": {"ss_scn_always_show_new": "yes"}})
+    assert skipped == ["ss_scn_always_show_new"]
+    assert state["ss_scn_always_show_new"] is True
+
+
+def test_page_road_scenario_supports_min_score_filter_and_default_roads(monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    import folium
+
+    rendered = []
+    monkeypatch.setattr(rg.StateManager, "_load_remote_defaults", staticmethod(lambda defaults: []))
+    monkeypatch.setattr(rg, "load_bundled_graph", lambda: (helpers.grid_graph(6, seed=1), "grid", None))
+    monkeypatch.setattr(rg, "st_folium", lambda m, **kw: rendered.append(m) or {})
+
+    def app():
+        import rent_gradient_road_scenario_under_test
+        rent_gradient_road_scenario_under_test.main()
+
+    at = AppTest.from_function(app, default_timeout=180)
+    at.session_state["ss_radii"] = ["300 m", "Global (n)"]
+    at.session_state["ss_choice"] = False
+    at.run()
+    assert not at.exception
+    assert at.text_area(key="ss_new_roads").value == rg.DEFAULT_NEW_ROADS
+
+    # Analyse and simulate a missing-link road inside the grid
+    next(b for b in at.button if "ตัวอย่างเชียงของ" in b.label).click().run()
+    next(b for b in at.button if "เสนอแนวตัวอย่าง" in b.label).click().run()
+    next(b for b in at.button if "จำลองคะแนน" in b.label).click().run()
+    assert not at.exception and not at.error
+
+    def road_scn_rows(fmap):
+        for child in fmap._children.values():
+            if isinstance(child, folium.FeatureGroup) and child.layer_name == "🛣️ ถนนตัดใหม่ (คะแนนเปลี่ยน)":
+                lines = [sub for sub in child._children.values() if type(sub).__name__ == "CompactLines"]
+                return rg.json.loads(lines[0].rows_json), rg.json.loads(lines[2].rows_json)
+        raise AssertionError("road_scenario layer not found")
+
+    old_0, new_0 = road_scn_rows(rendered[-1])
+    assert len(old_0) > 10 and len(new_0) >= 1
+
+    # Moving ss_min_score slider to 80% filters road_scenario without re-running analyse_network
+    analyse_calls = []
+    orig_analyse = rg.analyse_network
+    monkeypatch.setattr(rg, "analyse_network", lambda *a, **k: analyse_calls.append(1) or orig_analyse(*a, **k))
+
+    at.slider(key="ss_min_score").set_value(80).run()
+    assert not at.exception and analyse_calls == []
+    old_80, _ = road_scn_rows(rendered[-1])
+    assert 0 < len(old_80) < len(old_0)
+    # Every kept existing road row's tooltip ends with "= <score_after>" >= 80.0
+    assert all(float(r[2][1].split("=")[-1].strip()) >= 80.0 for r in old_80)
+    assert any("กรองคะแนน 80–100" in info.value for info in at.info)
+
+    # Hiding Space Syntax layer moves the filter slider under road_scenario options and keeps value=80
+    at.checkbox(key="show_space_syntax").uncheck().run()
+    assert not at.exception
+    assert at.slider(key="ss_min_score").value == 80
+    at.slider(key="ss_min_score").set_value(60).run()
+    assert not at.exception and analyse_calls == []
+    old_60, _ = road_scn_rows(rendered[-1])
+    assert len(old_80) <= len(old_60) < len(old_0)
+
+    # Always-show-new checkbox preserves all new road segments even at 100%
+    at.slider(key="ss_min_score").set_value(100).run()
+    at.checkbox(key="ss_scn_always_show_new").check().run()
+    assert not at.exception
+    _, new_100_kept = road_scn_rows(rendered[-1])
+    assert len(new_100_kept) == len(new_0)
+
+    # Re-enabling Space Syntax layer retains ss_min_score=100; UI lock disables controls
+    at.checkbox(key="show_space_syntax").check().run()
+    assert at.slider(key="ss_min_score").value == 100
+    at.toggle(key="ui_locked").set_value(True).run()
+    assert at.slider(key="ss_min_score").disabled
+    assert at.checkbox(key="ss_scn_always_show_new").disabled

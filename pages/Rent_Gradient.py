@@ -416,7 +416,7 @@ SESSION_KEYS_TO_SAVE: List[str] = [
     "show_anchor_boundary", "show_evidence_zone", "show_evidence_clusters",
     "show_space_syntax", "ss_kind", "ss_turn", "ss_radii", "ss_choice", "ss_radius_m", "ss_network",
     "ss_palette", "ss_scale", "ss_thick", "ss_topn", "ss_min_score",
-    "show_road_scenario", "ss_new_roads", "ss_snap_m", "ss_cross", "ss_scn_color",
+    "show_road_scenario", "ss_new_roads", "ss_snap_m", "ss_cross", "ss_scn_color", "ss_scn_always_show_new",
     "rent_samples", "rent_unit_label", "show_rent_rings", "show_rent_nodes",
     "anchor_lat", "anchor_lon", "anchor_radius_km",
     "anchor_use_evidence", "rent_use_evidence_anchor",
@@ -542,9 +542,19 @@ SS_SCENARIO = "ss_scenario"
 # value is written back on every run (see StateManager.initialize) and survives the widget being hidden.
 KEEP_ALIVE_KEYS = ("ss_turn", "ss_measure", "ss_view_radius", "ss_palette", "ss_scale", "ss_thick", "ss_topn",
                    "ss_min_score", "ss_view", "cityplan_opacity", "dol_opacity", "railway_opacity",
-                   "ss_scn_color") + SENTINEL2_OPTION_KEYS
+                   "ss_scn_color", "ss_scn_always_show_new") + SENTINEL2_OPTION_KEYS
 
 # Road scenario (🛣️ ถนนตัดใหม่ → คะแนน Space Syntax ก่อน/หลัง) — engine: SECTION 3c
+DEFAULT_NEW_ROADS: str = (
+    "20.215233911480343, 100.40429594542786\n"
+    "20.215916273112096, 100.39841146429396\n"
+    "20.217549314091656, 100.39587101228726\n"
+    "20.218824691179805, 100.39528653955799\n"
+    "20.277842936467007, 100.38390795307818\n"
+    "20.281313026316578, 100.38558854791548\n"
+    "20.28375686854999, 100.39401264402315"
+)
+
 ROAD_SCENARIO_CONFIG: Dict[str, Any] = {
     "snap_m": 30.0,          # ปลายถนนใหม่ห่างถนนเดิมไม่เกินนี้ → ต่อเข้าถนนเดิม (เกินนี้ = ปลายตัน)
     "join_node_m": 10.0,     # จุดต่อห่างแยก/ปลายถนนเดิมไม่เกินนี้ (ตามแนวถนน) → ใช้แยกเดิม ไม่สร้างแยกใหม่ติดกัน
@@ -798,10 +808,11 @@ class StateManager:
         "ss_view": "stats",
         # road scenario (🛣️ ถนนตัดใหม่): the typed roads and how they join are saved; the result stays in the session
         "show_road_scenario": True,
-        "ss_new_roads": "",
+        "ss_new_roads": DEFAULT_NEW_ROADS,
         "ss_snap_m": int(ROAD_SCENARIO_CONFIG["snap_m"]),
         "ss_cross": True,
         "ss_scn_color": "score",
+        "ss_scn_always_show_new": False,
         "analytics_view": "curve",
     }
 
@@ -7918,7 +7929,8 @@ def _options_space_syntax(ctx: Ctx, locked: bool) -> None:
     view = ctx.ss
     if view is None:
         st.slider("กรองคะแนนขั้นต่ำ (%)", 0, 100, step=1, format="%d%%", key="ss_min_score", disabled=locked,
-                  help="เช่น เลือก 80% จะแสดงคะแนน 80 ถึง 100 และลบ 0–79 ออก")
+                  help="เช่น เลือก 80% จะแสดงคะแนน 80 ถึง 100 และลบ 0–79 ออก "
+                       "(ใช้กับทั้งชั้น 🧭 Space Syntax และชั้น 🛣️ ถนนตัดใหม่)")
         cur_min = _clamp_min_score(st.session_state.get("ss_min_score", 0))
         if cur_min > 0:
             shown_range, removed_range = _ss_filter_range_labels(cur_min)
@@ -7938,7 +7950,8 @@ def _options_space_syntax(ctx: Ctx, locked: bool) -> None:
     st.selectbox("รัศมีที่แสดง", keys, key="ss_view_radius", disabled=locked, format_func=labels.get)
     st.caption(MEASURES[view.display["measure"]]["hint"])
     st.slider("กรองคะแนนขั้นต่ำ (%)", 0, 100, step=1, format="%d%%", key="ss_min_score", disabled=locked,
-              help="เช่น เลือก 80% จะแสดงคะแนน 80 ถึง 100 และลบ 0–79 ออก")
+              help="เช่น เลือก 80% จะแสดงคะแนน 80 ถึง 100 และลบ 0–79 ออก "
+                   "(ใช้กับทั้งชั้น 🧭 Space Syntax และชั้น 🛣️ ถนนตัดใหม่)")
     payload = ss_payload(ctx)
     min_score = _clamp_min_score(view.display.get("min_score", 0))
     shown_n, total_n = int(payload["shown_mask"].sum()), int(view.mask.sum())
@@ -7992,70 +8005,140 @@ def scenario_payload(ctx: Ctx) -> Dict[str, Any]:
 
     ``score`` colours (default): every road wears the Space Syntax layer's colour of its score *after* the new road,
     on the layer's own scale — old score 50, change +5 → the colour of 55; the new roads too, outlined in magenta.
-    ``delta`` colours: the change of the index, blue (down) → gray → red (up). Kept in the session LRU per
-    (scenario result, options), like :func:`ss_payload`.
+    ``delta`` colours: the change of the index, blue (down) → gray → red (up). Both modes honour ``ss_min_score``
+    (filtering existing roads by ``score_after`` and new roads by ``score_after_all`` unless
+    ``ss_scn_always_show_new`` is set), keeping pre-encoded JSON rows cached so slider changes stay O(N).
     """
     view, scn = ctx.ss, ctx.scenario
     d, mode = view.display, scn_color_mode(ctx)
-    key = ("scn", d["measure"], d["rkey"], d["scale"], d["thick"], d["palette"], mode)
+    min_score = _clamp_min_score(d.get("min_score", 0))
+    always_show_new = bool(ctx.show.get("ss_scn_always_show_new", False))
+    mask_arr = np.asarray(view.mask, dtype=bool)
+    mask_bytes = np.packbits(mask_arr).tobytes()
+    key = ("scn", d["measure"], d["rkey"], d["scale"], d["thick"], d["palette"], mode,
+           min_score, always_show_new, mask_bytes)
 
     def build() -> Dict[str, Any]:
         net, scenario = view.net, scn.scenario
-        cmp = compare_scenario(net, view.result, view.mask, scenario, scn.result, scn.mask,
-                               d["measure"], d["rkey"], d["scale"])
-        limit = delta_limit(cmp["pct"], view.mask)
+        base_key = ("scn-base", id(view.result), d["measure"], d["rkey"], d["scale"], d["thick"],
+                    d["palette"], mode, mask_bytes)
 
-        def by_score(score: np.ndarray, floor: float = 0.0) -> Tuple[List[str], np.ndarray]:
-            t = np.clip(score / 100.0, 0.0, 1.0)                      # NaN stays NaN → gray
-            weight = (1.2 + 2.6 * np.nan_to_num(t, nan=0.0)) if d["thick"] else np.full(len(t), 2.0)
-            return gradient_hex(t, d["palette"]), np.maximum(weight, floor)
+        def build_base() -> Dict[str, Any]:
+            cmp = compare_scenario(net, view.result, mask_arr, scenario, scn.result, scn.mask,
+                                   d["measure"], d["rkey"], d["scale"])
+            limit = delta_limit(cmp["pct"], mask_arr)
 
-        if mode == "score":
-            colors, weights = by_score(cmp["score_after"])
-        else:
-            colors = delta_hex(cmp["pct"], limit)
-            pct = np.nan_to_num(np.abs(cmp["pct"]), nan=0.0)
-            weights = 1.6 + 3.0 * np.minimum(pct / limit, 1.0) if d["thick"] else np.full(len(pct), 2.2)
-        shown_idx = np.flatnonzero(view.mask).tolist()
-        if _fast is not None and shown_idx:
-            flat_jsons, _ = _fast.cached_net_coord_jsons(net, COORD_DECIMALS, 6)
-            row_jsons = [
-                "[" + _json_js([
-                    colors[s], round(float(weights[s]), 2), [
-                        escape(_segment_label(net, s)),
-                        _score_sum(float(cmp["score_before"][s]), float(cmp["score_change"][s]), float(cmp["score_after"][s])),
-                        f"{_short(float(cmp['before'][s]))} → {_short(float(cmp['after'][s]))}", _signed(cmp["pct"][s]),
-                    ],
-                ])[1:-1] + "," + flat_jsons[s] + "]"
-                for s in shown_idx
-            ]
-            rows_json = "[" + ",".join(row_jsons) + "]"
-        else:
-            rows: List[list] = []
-            for s in shown_idx:
-                flat = np.round(net.seg_lonlat[s][:, ::-1], COORD_DECIMALS).ravel().tolist()
-                rows.append([colors[s], round(float(weights[s]), 2), [
-                    escape(_segment_label(net, s)),
-                    _score_sum(float(cmp["score_before"][s]), float(cmp["score_change"][s]), float(cmp["score_after"][s])),
-                    f"{_short(float(cmp['before'][s]))} → {_short(float(cmp['after'][s]))}", _signed(cmp["pct"][s]),
-                ], flat])
-            rows_json = _json_js(rows)
-        new = np.flatnonzero(scenario.is_new)
-        if mode == "score":
-            new_colors, new_weights = by_score(cmp["score_after_all"][new], floor=3.0)
-        else:
-            new_colors, new_weights = [NEW_ROAD_COLOR] * len(new), np.full(len(new), 6.0)
-        new_rows: List[list] = []
-        casing: List[list] = []                        # magenta outline under the new roads in score colours
-        for i, s in enumerate(new):
-            flat = np.round(scenario.net.seg_lonlat[s][:, ::-1], COORD_DECIMALS).ravel().tolist()
-            new_rows.append([new_colors[i], round(float(new_weights[i]), 2), [
-                escape(str(scenario.net.seg_name[s])), _short(round(float(cmp["score_after_all"][s]), 1)),
-                _short(float(cmp["after_all"][s])), round(float(scenario.net.seg_len[s]))], flat])
+            def by_score(score: np.ndarray, floor: float = 0.0) -> Tuple[List[str], np.ndarray]:
+                t = np.clip(score / 100.0, 0.0, 1.0)                      # NaN stays NaN → gray
+                weight = (1.2 + 2.6 * np.nan_to_num(t, nan=0.0)) if d["thick"] else np.full(len(t), 2.0)
+                return gradient_hex(t, d["palette"]), np.maximum(weight, floor)
+
             if mode == "score":
-                casing.append([NEW_ROAD_COLOR, round(float(new_weights[i]) + 4.0, 2), 0, flat])
-        return {"cmp": cmp, "limit": limit, "mode": mode, "rows_json": rows_json,
-                "new_json": _json_js(new_rows), "casing_json": _json_js(casing)}
+                colors, weights = by_score(cmp["score_after"])
+            else:
+                colors = delta_hex(cmp["pct"], limit)
+                pct = np.nan_to_num(np.abs(cmp["pct"]), nan=0.0)
+                weights = 1.6 + 3.0 * np.minimum(pct / limit, 1.0) if d["thick"] else np.full(len(pct), 2.2)
+            shown_idx = np.flatnonzero(mask_arr)
+            shown_list = shown_idx.tolist()
+            if _fast is not None and shown_list:
+                flat_jsons, _ = _fast.cached_net_coord_jsons(net, COORD_DECIMALS, 6)
+                row_jsons = [
+                    "[" + _json_js([
+                        colors[s], round(float(weights[s]), 2), [
+                            escape(_segment_label(net, s)),
+                            _score_sum(float(cmp["score_before"][s]), float(cmp["score_change"][s]),
+                                       float(cmp["score_after"][s])),
+                            f"{_short(float(cmp['before'][s]))} → {_short(float(cmp['after'][s]))}",
+                            _signed(cmp["pct"][s]),
+                        ],
+                    ])[1:-1] + "," + flat_jsons[s] + "]"
+                    for s in shown_list
+                ]
+            else:
+                row_jsons = [
+                    _json_js([
+                        colors[s], round(float(weights[s]), 2), [
+                            escape(_segment_label(net, s)),
+                            _score_sum(float(cmp["score_before"][s]), float(cmp["score_change"][s]),
+                                       float(cmp["score_after"][s])),
+                            f"{_short(float(cmp['before'][s]))} → {_short(float(cmp['after'][s]))}",
+                            _signed(cmp["pct"][s]),
+                        ],
+                        np.round(net.seg_lonlat[s][:, ::-1], COORD_DECIMALS).ravel().tolist(),
+                    ])
+                    for s in shown_list
+                ]
+            new_idx = np.flatnonzero(scenario.is_new)
+            if mode == "score":
+                new_colors, new_weights = by_score(cmp["score_after_all"][new_idx], floor=3.0)
+            else:
+                new_colors, new_weights = [NEW_ROAD_COLOR] * len(new_idx), np.full(len(new_idx), 6.0)
+            new_row_jsons: List[str] = []
+            casing_jsons: List[str] = []               # magenta outline under the new roads in score colours
+            for i, s in enumerate(new_idx):
+                flat = np.round(scenario.net.seg_lonlat[s][:, ::-1], COORD_DECIMALS).ravel().tolist()
+                new_row_jsons.append(_json_js([
+                    new_colors[i], round(float(new_weights[i]), 2), [
+                        escape(str(scenario.net.seg_name[s])), _short(round(float(cmp["score_after_all"][s]), 1)),
+                        _short(float(cmp["after_all"][s])), round(float(scenario.net.seg_len[s])),
+                    ], flat,
+                ]))
+                if mode == "score":
+                    casing_jsons.append(_json_js([NEW_ROAD_COLOR, round(float(new_weights[i]) + 4.0, 2), 0, flat]))
+            return {
+                "cmp": cmp, "limit": limit,
+                "shown_idx": shown_idx, "row_jsons": row_jsons,
+                "new_idx": new_idx, "new_row_jsons": new_row_jsons, "casing_jsons": casing_jsons,
+            }
+
+        base = lru_get(ctx.cache, base_key, scn.result, build_base)
+        cmp = base["cmp"]
+        shown_mask = ss_score_mask(mask_arr, cmp["score_after"], min_score)
+        new_mask = np.asarray(scenario.is_new, dtype=bool)
+        new_shown_mask = (
+            new_mask.copy()
+            if (min_score <= 0 or always_show_new)
+            else ss_score_mask(new_mask, cmp["score_after_all"], min_score)
+        )
+        if min_score > 0:
+            keep_old = shown_mask[base["shown_idx"]].tolist()
+            picked_old = [rj for rj, keep in zip(base["row_jsons"], keep_old) if keep]
+        else:
+            picked_old = base["row_jsons"]
+        if min_score > 0 and not always_show_new:
+            keep_new = new_shown_mask[base["new_idx"]].tolist()
+            picked_new = [rj for rj, keep in zip(base["new_row_jsons"], keep_new) if keep]
+            picked_casing = (
+                [cj for cj, keep in zip(base["casing_jsons"], keep_new) if keep]
+                if base["casing_jsons"] else []
+            )
+        else:
+            picked_new = base["new_row_jsons"]
+            picked_casing = base["casing_jsons"]
+        if len(scenario.junctions) == 0 or min_score <= 0 or always_show_new or bool(new_shown_mask[base["new_idx"]].all()):
+            junctions = scenario.junctions
+        elif not new_shown_mask.any():
+            junctions = np.empty((0, 2), dtype=float)
+        else:
+            endpoints = np.vstack([
+                ep
+                for s in np.flatnonzero(new_shown_mask)
+                for ep in (scenario.net.seg_lonlat[s][0], scenario.net.seg_lonlat[s][-1])
+            ])
+            keep_j = [
+                bool(np.any(np.all(np.abs(endpoints - j_pt) < 1e-9, axis=1)))
+                for j_pt in np.asarray(scenario.junctions, dtype=float)
+            ]
+            junctions = np.asarray(scenario.junctions, dtype=float)[keep_j]
+        return {
+            "cmp": cmp, "limit": base["limit"], "mode": mode,
+            "shown_mask": shown_mask, "new_shown_mask": new_shown_mask,
+            "rows_json": "[" + ",".join(picked_old) + "]",
+            "new_json": "[" + ",".join(picked_new) + "]",
+            "casing_json": "[" + ",".join(picked_casing) + "]",
+            "junctions": junctions,
+        }
 
     return lru_get(ctx.cache, key, scn.result, build)
 
@@ -8069,7 +8152,7 @@ def draw_road_scenario(ctx: Ctx) -> Any:
     # the hover handler is the group's, so the other sets of lines must not add it again (it would stack)
     CompactLines(payload["casing_json"], opacity=1.0).add_to(group)
     CompactLines(payload["new_json"], heads=NEW_ROAD_TIP_HEADS, opacity=1.0).add_to(group)
-    for lon, lat in ctx.scenario.scenario.junctions:
+    for lon, lat in payload["junctions"]:
         folium.CircleMarker([float(lat), float(lon)], radius=4, color="#000000", weight=1.5, fill=True,
                             fill_color="#ffffff", fill_opacity=1.0, tooltip="ทางแยกใหม่").add_to(group)
     return group
@@ -8077,6 +8160,24 @@ def draw_road_scenario(ctx: Ctx) -> Any:
 
 def legend_road_scenario(ctx: Ctx) -> str:
     payload, d = scenario_payload(ctx), ctx.ss.display
+    min_score = _clamp_min_score(d.get("min_score", 0))
+    filter_line = ""
+    if min_score > 0:
+        shown_range, removed_range = _ss_filter_range_labels(min_score)
+        shown_n, total_n = int(payload["shown_mask"].sum()), int(ctx.ss.mask.sum())
+        new_shown_n = int(payload["new_shown_mask"].sum())
+        new_total_n = int(ctx.scenario.scenario.is_new.sum())
+        always_new = bool(ctx.show.get("ss_scn_always_show_new", False))
+        new_txt = (
+            f" · ถนนใหม่ {new_shown_n:,}/{new_total_n:,}"
+            + (" (แสดงเสมอ)" if always_new else "")
+            if new_total_n > 0 else ""
+        )
+        filter_line = (
+            f'<div class="rg-muted" style="margin-top:2px;">'
+            f'กรองคะแนนหลังตัดถนน {shown_range} (ลบ {removed_range}) · '
+            f'ถนนเดิม {shown_n:,}/{total_n:,}{new_txt} segment</div>'
+        )
     if payload["mode"] == "score":
         ticks = payload["cmp"]["scaled"]["ticks"]
         if not ticks:
@@ -8091,6 +8192,7 @@ def legend_road_scenario(ctx: Ctx) -> str:
             '(สเกลเดียวกับชั้น Space Syntax)</div>'
             + _legend_swatch_row(NEW_ROAD_COLOR, "ขอบม่วง = ถนนใหม่ · ⚪ ทางแยกใหม่")
             + f'<div class="rg-muted">{SCALE_MODES[d["scale"]]} · {radius_label_for(d["rkey"])}</div>'
+            + filter_line
         )
     limit = payload["limit"]
     shown = f"{limit:.0f}" if limit >= 10 else f"{limit:.1f}"
@@ -8102,15 +8204,39 @@ def legend_road_scenario(ctx: Ctx) -> str:
         f'<span>🔵 −{shown}%</span><span>เท่าเดิม</span><span>+{shown}% 🔴</span></div>'
         + _legend_swatch_row(NEW_ROAD_COLOR, "ถนนใหม่ · ⚪ ทางแยกใหม่")
         + f'<div class="rg-muted">{radius_label_for(d["rkey"])}</div>'
+        + filter_line
     )
 
 
 def _options_road_scenario(ctx: Ctx, locked: bool) -> None:
-    """How the 🛣️ layer is coloured (changing it never recomputes the scenario)."""
+    """How the 🛣️ layer is coloured and filtered (changing these never recomputes the scenario)."""
     st.radio("สีของชั้นถนนตัดใหม่", list(SCN_COLOR_MODES), key="ss_scn_color", format_func=SCN_COLOR_MODES.get,
              disabled=locked, help="คะแนนหลังตัดถนน: ถนนช่วงที่คะแนนเดิม 50 เปลี่ยน +5 จะเป็นสีของคะแนน 55 "
                                    "บนสเกลเดียวกับชั้น Space Syntax")
-    st.caption("ตัวชี้วัด / รัศมี / สเกล / ชุดสี ตามชั้น 🧭 Space Syntax · ปิดชั้น Space Syntax ไว้จะเห็นชั้นนี้ชัดขึ้น")
+    if not st.session_state.get("show_space_syntax", False):
+        st.slider("กรองคะแนนขั้นต่ำ (%)", 0, 100, step=1, format="%d%%", key="ss_min_score", disabled=locked,
+                  help="เช่น เลือก 80% จะแสดงคะแนนหลังตัดถนน 80 ถึง 100 และลบ 0–79 ออก "
+                       "(ใช้ร่วมกับชั้น 🧭 Space Syntax)")
+    min_score = _clamp_min_score(st.session_state.get("ss_min_score", 0))
+    if min_score > 0:
+        shown_range, removed_range = _ss_filter_range_labels(min_score)
+        if ctx.ss is not None and ctx.scenario is not None:
+            payload = scenario_payload(ctx)
+            old_n, old_tot = int(payload["shown_mask"].sum()), int(ctx.ss.mask.sum())
+            new_n, new_tot = int(payload["new_shown_mask"].sum()), int(ctx.scenario.scenario.is_new.sum())
+            st.caption(f"🔍 กรองคะแนนหลังตัดถนน **{shown_range}** (ลบ {removed_range} ออก) · "
+                       f"ถนนเดิม **{old_n:,}** / {old_tot:,} · ถนนใหม่ **{new_n:,}** / {new_tot:,} segment")
+        else:
+            st.caption(f"🔍 กรองคะแนนหลังตัดถนน: แสดง **{shown_range}** (ลบ {removed_range} ออก)")
+        st.checkbox("แสดงเส้นถนนใหม่เสมอ (แม้คะแนน < ขั้นต่ำ)", key="ss_scn_always_show_new",
+                    disabled=locked,
+                    help="คงเส้นถนนใหม่และทางแยกไว้บนแผนที่เสมอ แม้บางช่วงของถนนใหม่ได้คะแนนต่ำกว่าเกณฑ์กรอง")
+    elif ctx.ss is not None and ctx.scenario is not None:
+        old_tot = int(ctx.ss.mask.sum())
+        new_tot = int(ctx.scenario.scenario.is_new.sum())
+        st.caption(f"🔍 แสดงทุกคะแนน **0–100** (ถนนเดิม {old_tot:,} + ถนนใหม่ {new_tot:,} segment)")
+    st.caption("ตัวชี้วัด / รัศมี / สเกล / ชุดสี / กรองคะแนนขั้นต่ำ ตามชั้น 🧭 Space Syntax · "
+               "ปิดชั้น Space Syntax ไว้จะเห็นชั้นนี้ชัดขึ้น")
 
 
 # ------------------------------------------------------------------ the registry (bottom → top)
@@ -8184,7 +8310,8 @@ LAYERS: Tuple[Layer, ...] = (
 )
 
 SHOW_KEYS: Tuple[str, ...] = tuple(layer.show_key for layer in LAYERS if layer.show_key) + (
-    "cityplan_opacity", "dol_opacity", "railway_opacity", "map_style_name", "ss_scn_color"
+    "cityplan_opacity", "dol_opacity", "railway_opacity", "map_style_name",
+    "ss_scn_color", "ss_scn_always_show_new",
 ) + SS_DISPLAY_KEYS + SENTINEL2_OPTION_KEYS
 
 
@@ -9645,9 +9772,11 @@ def view_road_scenario(ctx: Ctx) -> None:
     net, mask, d, scenario = view.net, view.mask, view.display, scn.scenario
     payload = scenario_payload(ctx)
     cmp = payload["cmp"]
+    min_score = _clamp_min_score(d.get("min_score", 0))
     index_name = "NAIN" if d["measure"] == "integration" else "NACH"
+    filter_txt = f" · กรองคะแนน {_ss_filter_range_labels(min_score)[0]}" if min_score > 0 else ""
     st.caption(f"แสดง: {MEASURES[d['measure']]['title']} · รัศมี {radius_label_for(d['rkey'])} · "
-               f"{SCALE_MODES[d['scale']]} — เปลี่ยนได้ที่ ชั้นแผนที่ → 🧭 Space Syntax")
+               f"{SCALE_MODES[d['scale']]}{filter_txt} — เปลี่ยนได้ที่ ชั้นแผนที่")
     shown = mask & np.isfinite(cmp["before"]) & np.isfinite(cmp["after"])
     totals = cmp["totals"]
     limit = ROAD_SCENARIO_CONFIG["change_pct"]
@@ -9666,6 +9795,19 @@ def view_road_scenario(ctx: Ctx) -> None:
     rank = "" if not np.isfinite(cmp["new_rank"]) else f" · ค่าดัชนีถนนใหม่สูงกว่า {cmp['new_rank']:.0f}% ของช่วงถนนเดิม"
     st.caption(f"{len(scenario.roads)} เส้น · ทางแยกใหม่ {len(scenario.junctions)} จุด{rank} · "
                f"จาก {int(shown.sum()):,} ช่วงถนนเดิมที่แสดง")
+    shown_after = payload["shown_mask"]
+    new_shown = payload["new_shown_mask"]
+    if min_score > 0:
+        shown_range, removed_range = _ss_filter_range_labels(min_score)
+        before_pass = ss_score_mask(mask, cmp["score_before"], min_score)
+        before_n, after_n = int(before_pass.sum()), int(shown_after.sum())
+        new_n, new_total = int(new_shown.sum()), int(scenario.is_new.sum())
+        st.info(
+            f"🔍 **กรองคะแนน {shown_range}** (ลบ {removed_range} ออกบนแผนที่): "
+            f"ถนนเดิมคะแนน ≥ {min_score}% เปลี่ยนจาก **{before_n:,}** → **{after_n:,}** ช่วง ({after_n - before_n:+,}) · "
+            f"ถนนใหม่ผ่านเกณฑ์ **{new_n:,}/{new_total:,}** ช่วง",
+            icon="🔍",
+        )
 
     st.markdown(f"**➕ คะแนนรวมทั้งโครงข่าย = ถนนเดิม + ถนนใหม่** (Σ {index_name} × ความยาว km)")
     r1, r2, r3, r4 = st.columns(4)
@@ -9726,7 +9868,8 @@ def view_road_scenario(ctx: Ctx) -> None:
             "Lat": float(net.seg_mid_lonlat[s, 1]), "Lon": float(net.seg_mid_lonlat[s, 0]),
         } for s in order])
 
-    ranked = np.flatnonzero(shown & np.isfinite(cmp["pct"]))
+    ranked_mask = (shown_after & shown & np.isfinite(cmp["pct"])) if min_score > 0 else (shown & np.isfinite(cmp["pct"]))
+    ranked = np.flatnonzero(ranked_mask)
     ranked = ranked[np.argsort(-cmp["pct"][ranked], kind="stable")]
     n_top = max(int(d["top_n"]), 5)
     number_formats = {"ยาว (m)": "%.0f", f"{index_name} ก่อน": "%.3f", f"{index_name} หลัง": "%.3f",
@@ -9734,11 +9877,12 @@ def view_road_scenario(ctx: Ctx) -> None:
                       "Lat": "%.5f", "Lon": "%.5f"}
     config = {name: st.column_config.NumberColumn(format=fmt) for name, fmt in number_formats.items()}
     gained, lost = ranked[cmp["pct"][ranked] > 0][:n_top], ranked[cmp["pct"][ranked] < 0][::-1][:n_top]
+    filter_note = f" · คะแนนใหม่ ≥ {min_score}%" if min_score > 0 else ""
     t1, t2 = st.columns(2)
     for column, picked, title, empty in ((t1, gained, "🔺 ถนนเดิมที่ค่าดัชนีเพิ่มขึ้นมากที่สุด", "ไม่มีช่วงที่เพิ่มขึ้น"),
                                          (t2, lost, "🔻 ถนนเดิมที่ค่าดัชนีลดลงมากที่สุด", "ไม่มีช่วงที่ลดลง")):
         with column:
-            st.markdown(f"**{title}** ({MEASURES[d['measure']]['thai']})")
+            st.markdown(f"**{title}** ({MEASURES[d['measure']]['thai']}{filter_note})")
             if len(picked):
                 st.dataframe(changes(picked), hide_index=True, width="stretch", column_config=config)
             else:
