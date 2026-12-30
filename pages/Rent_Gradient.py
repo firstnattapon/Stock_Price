@@ -8117,7 +8117,7 @@ def _options_road_scenario(ctx: Ctx, locked: bool) -> None:
 LAYERS: Tuple[Layer, ...] = (
     # tile overlays first: the browser always paints tiles below vector layers
     Layer("sentinel2", "Sentinel-2 L2A True Color", "บริบท & overlay", draw_sentinel2, _always,
-          show_key="show_sentinel2", label="🛰️ ดาวเทียม Sentinel-2 L2A True Color",
+          show_key="show_sentinel2", label="🛰️ Sentinel-2 L2A True Color",
           hint="ภาพดาวเทียม Sentinel-2 L2A ตรงกับ Copernicus Browser เลือกเวลาได้ (Date: Single / Date: Mosaic)",
           legend=legend_sentinel2, legend_rank=70, options=_options_sentinel2, panel_rank=10),
     Layer("traffic", "Google Traffic", "บริบท & overlay", draw_traffic, _always, show_key="show_traffic",
@@ -8349,7 +8349,7 @@ def _render_sidebar_config_section(locked: bool) -> None:
     """Config Import / Export expander."""
     with st.expander("💾 จัดการ Config (Export/Import)", expanded=False):
         # สร้าง bundle เฉพาะเมื่อผู้ใช้กดปุ่ม — ไม่ zip cache ก้อนใหญ่ทุก rerun
-        if st.button("📦 เตรียม Bundle (.zip)", use_container_width=True, disabled=locked):
+        if st.button("📦 เตรียม Bundle (.zip)", width="stretch", disabled=locked):
             st.session_state["_bundle_bytes"] = export_bundle_zip()
         if st.session_state.get("_bundle_bytes"):
             st.download_button(
@@ -8357,7 +8357,7 @@ def _render_sidebar_config_section(locked: bool) -> None:
                 st.session_state["_bundle_bytes"],
                 "rent_gradient_bundle.zip",
                 "application/zip",
-                use_container_width=True,
+                width="stretch",
                 disabled=locked,
             )
 
@@ -8366,7 +8366,7 @@ def _render_sidebar_config_section(locked: bool) -> None:
             type=["zip"],
             key="bundle_uploader",
         )
-        if uploaded_bundle and st.button("ยืนยันการโหลด Bundle", use_container_width=True, disabled=locked):
+        if uploaded_bundle and st.button("ยืนยันการโหลด Bundle", width="stretch", disabled=locked):
             bundle_result = import_bundle_zip(uploaded_bundle.read())
             if bundle_result["success"]:
                 mode = "config + cache" if bundle_result["cache_loaded"] else "config เท่านั้น"
@@ -8381,7 +8381,7 @@ def _render_sidebar_config_section(locked: bool) -> None:
         st.markdown("---")
         st.markdown("##### Import Bundle from GitHub")
         st.caption("แหล่งข้อมูลคงที่: เชียงของ.zip")
-        if st.button("นำเข้า Bundle จาก GitHub", use_container_width=True, disabled=locked):
+        if st.button("นำเข้า Bundle จาก GitHub", width="stretch", disabled=locked):
             bundle_bytes, err = download_github_bundle()
             if err:
                 st.error(err)
@@ -8400,6 +8400,61 @@ def _render_sidebar_config_section(locked: bool) -> None:
                         st.error(err_msg)
 
 
+def _render_sidebar_cache_section(locked: bool) -> None:
+    """Disk cache management expander (OSMnx road graphs)."""
+    with st.expander("🗄️ จัดการ Cache (OSMnx)", expanded=False):
+        cache_stats = get_cache_stats()
+        if cache_stats["count"] > 0:
+            st.caption(
+                f"📊 **{cache_stats['count']} ไฟล์** "
+                f"({cache_stats['size_mb']:.1f} MB)"
+            )
+
+            if st.button(
+                "📤 Export Cache (.zip)",
+                width="stretch",
+                key="export_cache_btn",
+                disabled=locked,
+            ):
+                st.session_state["_cache_zip_bytes"] = export_cache_as_zip()
+            if st.session_state.get("_cache_zip_bytes"):
+                st.download_button(
+                    "⬇ Download Ready",
+                    data=st.session_state["_cache_zip_bytes"],
+                    file_name="osmnx_cache.zip",
+                    mime="application/zip",
+                    width="stretch",
+                )
+
+            if st.button(
+                "🗑️ ล้าง Cache",
+                width="stretch",
+                type="secondary",
+                disabled=locked,
+            ):
+                clear_disk_cache()
+                st.toast("ล้าง Cache สำเร็จ!", icon="✅")
+                st.rerun()
+        else:
+            st.caption("📊 **Cache ว่างเปล่า**")
+
+
+def _render_sidebar_system_panel(locked: bool) -> None:
+    """System category: Geoapify API key, Config Import/Export, and OSMnx Cache."""
+    with st.expander("⚙️ ระบบ · Config · API Key · Cache", expanded=False):
+        with st.expander("🔑 Geoapify API Key", expanded=False):
+            st.text_input(
+                "Geoapify API Key",
+                key="api_key",
+                type="password",
+                disabled=locked,
+                help="ใช้สำหรับคำนวณ Isochrone ในขั้น ①",
+            )
+            st.caption("ใช้สำหรับเรียก Geoapify Isoline API (มีค่าเริ่มต้นให้พร้อมใช้งาน)")
+        _render_sidebar_config_section(locked)
+        _render_sidebar_cache_section(locked)
+
+
 def _render_sidebar_marker_input(locked: bool) -> None:
     """Where an Active Marker is typed in ("Lat, Lng"). The map itself never adds one."""
     st.caption("📍 เพิ่ม Active Marker: กรอก Lat, Lng (ดูพิกัดเมาส์ที่มุมขวาล่างของแผนที่)")
@@ -8411,7 +8466,7 @@ def _render_sidebar_marker_input(locked: bool) -> None:
         key="manual_coords",
         disabled=locked,
     )
-    if c2.button("เพิ่ม", use_container_width=True, disabled=locked):
+    if c2.button("เพิ่ม", width="stretch", disabled=locked):
         try:
             lat, lng = _parse_anchor_center_input(coords_input)
         except ValueError as exc:
@@ -8445,11 +8500,11 @@ def _render_sidebar_marker_list(locked: bool) -> List[Tuple[int, Dict[str, Any]]
 
     # Delete last / Reset buttons
     c1, c2 = st.columns(2)
-    if c1.button("❌ ลบจุดล่าสุด", use_container_width=True, disabled=locked) and markers:
+    if c1.button("❌ ลบจุดล่าสุด", width="stretch", disabled=locked) and markers:
         StateManager.pop_last_marker()
         StateManager.clear_results(["isochrone", "intersection", "rent"])
         st.rerun()
-    if c2.button("🔄 รีเซ็ต", use_container_width=True, disabled=locked):
+    if c2.button("🔄 รีเซ็ต", width="stretch", disabled=locked):
         StateManager.reset()
         st.rerun()
 
@@ -8458,7 +8513,7 @@ def _render_sidebar_marker_list(locked: bool) -> List[Tuple[int, Dict[str, Any]]
     if markers:
         st.markdown("---")
         for i, m in enumerate(markers):
-            col1, col2, col3 = st.columns([0.15, 0.70, 0.15])
+            col1, col2, col3 = st.columns([0.14, 0.68, 0.18])
 
             prev_active = m.get("active", True)
             is_active = col1.checkbox(
@@ -8487,62 +8542,23 @@ def _render_sidebar_marker_list(locked: bool) -> List[Tuple[int, Dict[str, Any]]
 
 def _render_sidebar_network_panel(locked: bool) -> bool:
     """
-    Render the Network Analysis expander (cache management + run button).
+    Render the Network Analysis expander (run button + results preview).
 
     Returns ``True`` if the user clicked **Run Network Analysis**.
     """
-    with st.expander("🕸️ วิเคราะห์โครงข่าย (Network Analysis)", expanded=True):
-        st.caption("วิเคราะห์ความสำคัญของถนน (OSMnx)")
+    with st.expander("🕸️ ③ วิเคราะห์โครงข่าย (Network)", expanded=False):
+        st.caption("วิเคราะห์ความสำคัญของถนน (OSMnx) ในพื้นที่ Travel Areas")
 
         can_analyze = StateManager.get_isochrone_data() is not None
         if can_analyze:
             st.info("✅ **Scope:** พื้นที่ Travel Areas ทั้งหมด", icon="🗺️")
         else:
-            st.warning("⚠️ **Scope:** กรุณาคำนวณ Isochrone ก่อน", icon="🛑")
+            st.warning("⚠️ **Scope:** กรุณาคำนวณ Isochrone ในขั้น ① ก่อน", icon="🛑")
 
-        # ---- Cache Management ----
-        cache_stats = get_cache_stats()
-        st.markdown("##### 💾 Cache Management")
-
-        if cache_stats["count"] > 0:
-            st.caption(
-                f"📊 **{cache_stats['count']} ไฟล์** "
-                f"({cache_stats['size_mb']:.1f} MB)"
-            )
-
-            if st.button(
-                "📤 Export Cache (.zip)",
-                use_container_width=True,
-                key="export_cache_btn",
-                disabled=locked,
-            ):
-                st.session_state["_cache_zip_bytes"] = export_cache_as_zip()
-            if st.session_state.get("_cache_zip_bytes"):
-                st.download_button(
-                    "⬇ Download Ready",
-                    data=st.session_state["_cache_zip_bytes"],
-                    file_name="osmnx_cache.zip",
-                    mime="application/zip",
-                    use_container_width=True,
-                )
-
-            if st.button(
-                "🗑️ ล้าง Cache",
-                use_container_width=True,
-                type="secondary",
-                disabled=locked,
-            ):
-                clear_disk_cache()
-                st.toast("ล้าง Cache สำเร็จ!", icon="✅")
-                st.rerun()
-        else:
-            st.caption("📊 **Cache ว่างเปล่า**")
-
-
-        st.markdown("---")
         do_network: bool = st.button(
             "🚀 Run Network Analysis",
-            use_container_width=True,
+            type="primary" if can_analyze else "secondary",
+            width="stretch",
             disabled=(not can_analyze) or locked,
         )
 
@@ -8568,7 +8584,7 @@ def _render_sidebar_network_panel(locked: bool) -> bool:
 
             if st.button(
                 "➕ เพิ่มจุดนี้ลงในรายการ",
-                use_container_width=True,
+                width="stretch",
                 type="secondary",
                 disabled=locked,
             ):
@@ -8596,7 +8612,7 @@ def _render_sidebar_network_panel(locked: bool) -> bool:
             best = golden_spots[0]
             if st.button(
                 "➕ เพิ่มจุดทำเลที่ดินทองอันดับ 1",
-                use_container_width=True,
+                width="stretch",
                 type="secondary",
                 disabled=locked,
             ):
@@ -8605,7 +8621,7 @@ def _render_sidebar_network_panel(locked: bool) -> bool:
                 st.toast("เพิ่มทำเลที่ดินทองแล้ว! กรุณากดคำนวณใหม่", icon="💎")
                 st.rerun()
 
-        st.caption("เปิด/ปิดชั้น Betweenness · Nodes · Golden Spots ที่แผง ชั้นแผนที่")
+        st.caption("เปิด/ปิดชั้น Betweenness · Nodes · Golden Spots ที่แผง 🗺️ ชั้นแผนที่")
 
     return do_network
 
@@ -8812,13 +8828,9 @@ def _evidence_summary(evidence: Dict[str, Any], composite: Optional[Dict[str, An
 
 def _render_sidebar_anchor_panel(locked: bool) -> bool:
     """One button, one road download, both anchors (Composite + Closeness 100%)."""
-    with st.expander("🎯 Automated CBD Anchor", expanded=True):
-        st.caption("กำหนดพื้นที่ศึกษา แล้วค้นหาจุดศูนย์กลางเชิงโครงข่ายถนน (ไม่ใช้ seed — ผลซ้ำได้เสมอ)")
-        st.info(
-            "ผลลัพธ์คือ **ศูนย์กลางเชิงโครงข่ายถนน** ของพื้นที่ที่เลือก (ขึ้นกับจุดศูนย์กลาง/รัศมี) "
-            "ยังไม่ได้พิสูจน์ว่าตรงกับ CBD เชิงเศรษฐกิจ — ดูป้ายความนิ่งด้านล่าง "
-            "และเทียบกับจุดที่ทราบก่อนใช้ตัดสินใจ",
-            icon="ℹ️",
+    with st.expander("🎯 ② Automated CBD Anchor", expanded=False):
+        st.caption(
+            "หาศูนย์กลางเชิงโครงข่ายถนนในพื้นที่ศึกษา (ขึ้นกับจุดศูนย์กลาง/รัศมี — ดูความนิ่งก่อนตัดสินใจ)"
         )
         if "anchor_center_input" not in st.session_state:
             st.session_state["anchor_center_input"] = (
@@ -8886,8 +8898,9 @@ def _render_sidebar_anchor_panel(locked: bool) -> bool:
 
         run_anchor = st.button(
             "🎯 ค้นหา CBD Anchor อัตโนมัติ",
+            type="primary",
             disabled=locked or not HAS_SCIPY or not center_valid,
-            use_container_width=True,
+            width="stretch",
         )
 
         if result:
@@ -8940,7 +8953,7 @@ def _render_sidebar_rent_panel(locked: bool) -> bool:
 
     Returns ``True`` if the user clicked **คำนวณ Rent Gradient**.
     """
-    with st.expander("💰 Rent Gradient (Bid-Rent)", expanded=True):
+    with st.expander("💰 ⑥ Rent Gradient (Bid-Rent)", expanded=False):
         st.caption("หลัก Alonso-Muth-Mills: **R(d) = R₀ · e^(−λ·d)** — ค่าเช่าลดลงตามระยะจาก CBD")
 
         can_run = (StateManager.get_isochrone_data() is not None
@@ -8960,7 +8973,7 @@ def _render_sidebar_rent_panel(locked: bool) -> bool:
             df,
             num_rows="dynamic",
             hide_index=True,
-            use_container_width=True,
+            width="stretch",
             disabled=locked,
             column_config={
                 "lat": st.column_config.NumberColumn("Lat", format="%.5f"),
@@ -8973,11 +8986,12 @@ def _render_sidebar_rent_panel(locked: bool) -> bool:
 
         st.text_input("หน่วยราคา", key="rent_unit_label", disabled=locked)
 
-        st.caption("เปิด/ปิด Rent Rings · Rent Heat ที่แผง ชั้นแผนที่ (Rent Heat ต้องรัน Network Analysis ก่อน)")
+        st.caption("เปิด/ปิด Rent Rings · Rent Heat ที่แผง 🗺️ ชั้นแผนที่ (Rent Heat ต้องรัน Network Analysis ก่อน)")
 
         do_rent: bool = st.button(
             "🧮 คำนวณ Rent Gradient",
-            use_container_width=True,
+            type="primary" if can_run else "secondary",
+            width="stretch",
             disabled=(not can_run) or locked,
         )
 
@@ -9043,24 +9057,41 @@ def _layer_available(layer: Layer, ctx: Ctx) -> bool:
         return False
 
 
+_LAYER_GROUP_ICONS: Dict[str, str] = {
+    "โครงข่ายถนน": "🛣️",
+    "Rent Gradient": "💰",
+    "Automated Anchor": "🎯",
+    "บริบท & overlay": "🛰️",
+}
+
+
 def _render_sidebar_layers_panel(ctx: Ctx, locked: bool) -> None:
-    """Every layer checkbox in one place, generated from ``LAYERS`` (same ``show_*`` keys as before)."""
-    with st.expander("🗺️ ชั้นแผนที่ (Layers)", expanded=True):
+    """Every layer checkbox in one place, grouped into collapsed categories by default."""
+    with st.expander("🗺️ ชั้นแผนที่ & สไตล์ (Layers)", expanded=False):
         st.selectbox("สไตล์แผนที่", list(MAP_STYLES.keys()), key="map_style_name", disabled=locked)
         for group in PANEL_GROUPS:
             rows = sorted((layer for layer in LAYERS if layer.group == group and layer.show_key),
                           key=lambda layer: layer.panel_rank)
             if not rows:
                 continue
-            st.markdown(f"**{group}**")
-            for layer in rows:
-                st.checkbox(layer.label or layer.title, key=layer.show_key, disabled=locked)
-                if layer.hint:
-                    st.caption(layer.hint)
-                if layer.requires and not _layer_available(layer, ctx):
-                    st.caption(f"⏳ ยังไม่มีข้อมูล — {layer.requires}")
-                if layer.options is not None and st.session_state.get(layer.show_key):
-                    layer.options(ctx, locked)
+            icon = _LAYER_GROUP_ICONS.get(group, "📁")
+            with st.expander(f"{icon} {group}", expanded=False):
+                active_count = sum(
+                    1 for layer in rows
+                    if st.session_state.get(layer.show_key) and _layer_available(layer, ctx)
+                )
+                st.caption(f"เปิดแสดง {active_count}/{len(rows)} ชั้น")
+                for layer in rows:
+                    st.checkbox(
+                        layer.label or layer.title,
+                        key=layer.show_key,
+                        disabled=locked,
+                        help=layer.hint or None,
+                    )
+                    if layer.requires and not _layer_available(layer, ctx):
+                        st.caption(f"⏳ ยังไม่มีข้อมูล — {layer.requires}")
+                    if layer.options is not None and st.session_state.get(layer.show_key):
+                        layer.options(ctx, locked)
 
 
 def _ss_status(params: Dict[str, Any]) -> None:
@@ -9082,11 +9113,10 @@ def _ss_status(params: Dict[str, Any]) -> None:
 def _render_sidebar_space_syntax_panel(locked: bool) -> Dict[str, Any]:
     """Space Syntax panel — what to analyse. Returns the pressed buttons and the chosen parameters."""
     state = st.session_state
-    with st.expander("🧭 Space Syntax (เข้าถึงง่าย แดง→น้ำเงิน)", expanded=True):
-        st.caption("ไล่สีทุกช่วงถนนตามคะแนนการเข้าถึง — Integration (NAIN) / Choice (NACH) แบบ Segment Analysis · "
-                   "ผลขึ้นเป็นชั้นบนแผนที่ และเป็นมุมมอง 🧭 ใต้แผนที่")
+    with st.expander("🧭 ④ Space Syntax (การเข้าถึงถนน)", expanded=False):
+        st.caption("ไล่สีทุกช่วงถนนตามคะแนนการเข้าถึง — Integration (NAIN) / Choice (NACH) แบบ Segment Analysis")
         st.caption(f"ศูนย์พื้นที่ศึกษา: **{float(state['anchor_lat']):.5f}, {float(state['anchor_lon']):.5f}** "
-                   "— แก้ได้ที่แผง Automated CBD Anchor")
+                   "— แก้ที่ ② Automated CBD Anchor")
         st.slider("รัศมีที่แสดงผล (m)", MIN_RADIUS_M, MAX_RADIUS_M, step=250, key="ss_radius_m", disabled=locked,
                   help="คำนวณบนโครงข่ายที่กว้างกว่านี้ 20% แล้วแสดง/จัดอันดับเฉพาะในรัศมีนี้ เพื่อลด edge effect")
         st.selectbox("ชนิดโครงข่าย", list(NETWORK_TYPES), key="ss_network", format_func=NETWORK_TYPES.get,
@@ -9171,7 +9201,7 @@ def _fill_shortcut_example() -> None:
 def _render_sidebar_road_scenario_panel(locked: bool) -> Dict[str, bool]:
     """🛣️ Road scenario panel — where the new roads are typed. Returns the pressed buttons."""
     state = st.session_state
-    with st.expander("🛣️ จำลองถนนตัดใหม่ (คะแนน Space Syntax เปลี่ยนอย่างไร)", expanded=False):
+    with st.expander("🛣️ ⑤ จำลองถนนตัดใหม่", expanded=False):
         st.caption("ใส่แนวถนนใหม่ → วิเคราะห์ Space Syntax ซ้ำด้วยค่าตั้งเดิม → ดูว่าถนนเดิมช่วงไหนคะแนนขึ้น/ลง "
                    "และถนนใหม่ได้คะแนนเท่าไร · ต้องกด 🧮 วิเคราะห์ Space Syntax ก่อน")
         note = state.pop("_ss_scn_note", None)
@@ -9196,53 +9226,44 @@ def _render_sidebar_road_scenario_panel(locked: bool) -> Dict[str, bool]:
 
 def render_sidebar() -> Dict[str, Any]:
     """
-    Orchestrate the sidebar in pipeline order:
-    markers + Isochrone → Network → Automated Anchor (sets the study area) → Space Syntax → Rent Gradient.
-    (The layers panel is drawn by ``main`` after the stages ran, so it can show what has data.)
-
-    Returns the user's intents: ``calc / network / anchor / rent / space_syntax / road_scenario`` are True for the
-    button that was pressed (``demo`` = the offline Space Syntax example, ``road_scenario_clear`` = drop the road
-    scenario), plus ``ss_params`` / ``ss_status`` (a placeholder for the status line) / ``active`` / ``locked``.
+    Orchestrate the sidebar into clear, collapsed-by-default categories:
+    Setup (Markers/Isochrone, Automated Anchor) → Analysis (Network, Space Syntax, Road Scenario, Rent Gradient)
+    → Map & System (Layers drawn via ``layers_slot`` after stages, System/Config/API/Cache).
     """
     with st.sidebar:
         st.header("⚙️ การตั้งค่า")
-
         ui_locked = st.toggle("🔒 Lock Active Markers + เมนูทั้งหมด", key=StateManager.K_UI_LOCKED)
-        _render_sidebar_config_section(ui_locked)
-        st.markdown("---")
-        _render_sidebar_marker_input(ui_locked)
 
-        st.text_input("Geoapify API Key", key="api_key", type="password", disabled=ui_locked)
-
-        active_list = _render_sidebar_marker_list(ui_locked)
-        _render_sidebar_isochrone_settings(ui_locked)
-
-        do_calc: bool = st.button(
-            "🧩 ① คำนวณหา Isochrone CBD",
-            type="primary",
-            use_container_width=True,
-            disabled=ui_locked,
-        )
-        st.markdown("---")
-
-        do_network = _render_sidebar_network_panel(ui_locked)
-        st.markdown("---")
+        st.markdown('<div class="rg-sb-cat">📍 เตรียมข้อมูล &amp; พื้นที่</div>', unsafe_allow_html=True)
+        with st.expander("📍 ① หมุด & Isochrone CBD", expanded=False):
+            _render_sidebar_marker_input(ui_locked)
+            active_list = _render_sidebar_marker_list(ui_locked)
+            st.markdown("---")
+            _render_sidebar_isochrone_settings(ui_locked)
+            do_calc: bool = st.button(
+                "🧩 ① คำนวณหา Isochrone CBD",
+                type="primary",
+                width="stretch",
+                disabled=ui_locked,
+            )
 
         do_anchor = _render_sidebar_anchor_panel(ui_locked)
-        st.markdown("---")
 
+        st.markdown('<div class="rg-sb-cat">🔬 วิเคราะห์โครงข่าย &amp; ค่าเช่า</div>', unsafe_allow_html=True)
+        do_network = _render_sidebar_network_panel(ui_locked)
         space_syntax = _render_sidebar_space_syntax_panel(ui_locked)
         road_scenario = _render_sidebar_road_scenario_panel(ui_locked)
-        st.markdown("---")
-
         do_rent = _render_sidebar_rent_panel(ui_locked)
-        st.markdown("---")
+
+        st.markdown('<div class="rg-sb-cat">🗺️ แผนที่ &amp; ระบบ</div>', unsafe_allow_html=True)
+        layers_slot = st.container()
+        _render_sidebar_system_panel(ui_locked)
 
     return {"calc": do_calc, "network": do_network, "anchor": do_anchor, "rent": do_rent,
             "space_syntax": space_syntax["run"] or space_syntax["demo"], "demo": space_syntax["demo"],
             "ss_params": space_syntax["params"], "ss_status": space_syntax["status"],
             "road_scenario": road_scenario["run"], "road_scenario_clear": road_scenario["clear"],
-            "active": active_list, "locked": ui_locked}
+            "layers_slot": layers_slot, "active": active_list, "locked": ui_locked}
 
 
 def _stability_popup(result: Dict[str, Any]) -> str:
@@ -9909,7 +9930,10 @@ def view_marks(_ctx: Ctx) -> None:
         if not has_rent:
             st.caption("คำนวณ Rent Gradient เพื่อดูราคาประเมินของแต่ละหมุด")
     else:
-        st.info("ยังไม่มีหมุด — กรอกพิกัด Lat, Lng ที่ ⚙️ การตั้งค่า แล้วกด เพิ่ม", icon="📍")
+        st.info(
+            "ยังไม่มีหมุด — กรอกพิกัด Lat, Lng ที่ ⚙️ การตั้งค่า → 📍 ① หมุด & Isochrone CBD แล้วกด เพิ่ม",
+            icon="📍",
+        )
 
 
 def view_theory(_ctx: Ctx) -> None:
@@ -10681,13 +10705,21 @@ def run_stages(intents: Dict[str, Any]) -> None:
 def main() -> None:
     st.set_page_config(**PAGE_CONFIG)
 
-    # Inject minimal CSS to fix spacing
+    # Inject minimal CSS to fix spacing and keep categorized sidebar headers clean
     st.markdown(
         "<style>"
         ".block-container { padding-top: 2rem; padding-bottom: 0rem; } "
         "h1 { margin-bottom: 0px; } "
         "div[data-testid=\"stHorizontalBlock\"] button "
-        "{ padding: 0rem 0.5rem; }"
+        "{ padding: 0rem 0.5rem; } "
+        "@media (min-width: 768px) { section[data-testid=\"stSidebar\"] { min-width: 320px; } } "
+        ".rg-sb-cat { font-size: 0.75rem; font-weight: 700; letter-spacing: 0.03em; "
+        "color: color-mix(in srgb, currentColor 65%, transparent); "
+        "margin: 0.45rem 0 0.1rem 0; padding-bottom: 0.18rem; "
+        "border-bottom: 1px solid color-mix(in srgb, currentColor 15%, transparent); } "
+        "section[data-testid=\"stSidebar\"] [data-testid=\"stVerticalBlock\"] { gap: 0.55rem; } "
+        "section[data-testid=\"stSidebar\"] [data-testid=\"stExpander\"] summary "
+        "{ font-weight: 600; font-size: 0.90rem; }"
         "</style>",
         unsafe_allow_html=True,
     )
@@ -10702,7 +10734,7 @@ def main() -> None:
     with intents["ss_status"]:
         _ss_status(intents["ss_params"])        # (the sidebar was drawn before the stage ran)
     ctx = build_ctx()                           # 3. one read-only snapshot for the layers
-    with st.sidebar:
+    with intents["layers_slot"]:
         _render_sidebar_layers_panel(ctx, intents["locked"])
     render_header()
     render_metrics_row()
