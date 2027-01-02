@@ -1111,6 +1111,8 @@ def _anchor_projection(lat: float, lon: float) -> Transformer:
     """Local azimuthal equidistant coordinates in metres."""
     if not (-85 <= lat <= 85 and -180 <= lon <= 180):
         raise ValueError("Study centre requires latitude ±85° and longitude ±180°.")
+    if _fast is not None:
+        return _fast.cached_anchor_projection(lat, lon)
     local = CRS.from_proj4(
         f"+proj=aeqd +lat_0={lat} +lon_0={lon} +datum=WGS84 +units=m"
     )
@@ -1287,447 +1289,473 @@ def find_cbd_anchors(
         raise ValueError("Invalid row budget.")
     if not 2 <= len(graph) <= ANCHOR_CONFIG["max_nodes"]:
         raise ValueError("Road graph must contain 2–100,000 nodes; reduce the study area.")
-    if CRS.from_user_input(graph.graph.get("crs", "EPSG:4326")) != CRS.from_epsg(4326):
-        raise ValueError("Road graph must use WGS84 longitude/latitude (EPSG:4326).")
+    crs_raw = graph.graph.get("crs", "EPSG:4326")
+    if not (isinstance(crs_raw, str) and crs_raw.strip().upper() == "EPSG:4326"):
+        if CRS.from_user_input(crs_raw) != CRS.from_epsg(4326):
+            raise ValueError("Road graph must use WGS84 longitude/latitude (EPSG:4326).")
 
-    net = _road_network(graph)
-    nodes, matrix, lonlat = net["nodes"], net["matrix"], net["lonlat"]
-    n = len(nodes)
-    if (not np.isfinite(lonlat).all() or (np.abs(lonlat[:, 0]) > 180).any()
-            or (np.abs(lonlat[:, 1]) > 90).any()):
-        raise ValueError("Invalid road node coordinates.")
-    projection = _anchor_projection(*study_center)
-    xy = np.column_stack(projection.transform(lonlat[:, 0], lonlat[:, 1]))
-    radial_distance = np.linalg.norm(xy, axis=1)
-    eligible = np.flatnonzero(radial_distance <= study_radius_m)
-    if len(eligible) < 2:
-        raise ValueError("Fewer than two connected road nodes inside the study circle.")
-    prep_done = time.perf_counter()
-
-    degrees = np.diff(matrix.indptr).astype(float)  # distinct neighbours (no parallels)
-    junctions = np.flatnonzero(degrees >= 3)
-    composite_pool = eligible[degrees[eligible] >= 3]
-    junction_fallback = len(composite_pool) == 0
-    if junction_fallback:
-        composite_pool = eligible
-    pools = {"composite": composite_pool, "closeness": eligible}
-    density = np.zeros(n)
-    density_nodes = np.arange(n) if stability else eligible  # perturbed circles reach outside
-    if len(junctions):
-        # Inclusive radius with a sub-micrometre tolerance: lattice points that sit
-        # exactly on the circle land at 500 ± 1e-9 m after the CRS round trip, so a
-        # bare "<= 500" would depend on pyproj/libm rounding rather than geometry.
-        density[density_nodes] = cKDTree(xy[junctions]).query_ball_point(
-            xy[density_nodes], ANCHOR_CONFIG["density_radius_m"] + 1e-6, return_length=True)
-    # Diagnostics (and the Closeness-100% record): share of the inside maximum.
-    degree_norm = degrees / max(float(degrees[eligible].max()), 1.0)
-    density_norm = density / max(float(density[eligible].max()), 1.0)
-
-    def midrank(values, pool_nodes):
-        """Mid-rank percentile of each value within ``pool_nodes``, in (0, 1)."""
-        pool = np.sort(values[pool_nodes])
-        return (np.searchsorted(pool, values, side="left")
-                + np.searchsorted(pool, values, side="right")) / (2.0 * len(pool))
-
-    degree_rank = midrank(degrees, composite_pool)
-    density_rank = midrank(density, composite_pool)
-    weights = {"closeness": 0.50, "degree": 0.30, "density": 0.20}
-    n_destinations = len(eligible)
-    rows_budget = int(max_rows) if max_rows else int(np.clip(
-        ANCHOR_CONFIG["max_row_nodes"] // n, ANCHOR_CONFIG["min_rows"], ANCHOR_CONFIG["max_rows"]))
-
-    # Fixed reference sample of destinations (constant seed): exact closeness
-    # calibrates the composite normaliser and the summed distance rows rank every
-    # candidate by pivot closeness. Its rows are shared, never recomputed.
-    # The sample size is a property of the graph, not of the run: it fixes the composite
-    # normaliser, so it must not move with ``max_rows`` or the objective would change
-    # between a certified run and a screened one. Huge graphs use fewer pivots (their
-    # rows cost the most) — at 100k nodes that is ~half of the previous pivot time.
-    ref_target = float(ANCHOR_CONFIG["reference_nodes"])
-    if n > ANCHOR_CONFIG["reference_shrink_above_nodes"]:
-        ref_target = max(float(ANCHOR_CONFIG["reference_min_nodes"]),
-                         ref_target * (ANCHOR_CONFIG["reference_shrink_above_nodes"] / n) ** 0.5)
-    n_ref = min(n_destinations, int(round(ref_target)))
-    ref_nodes = np.sort(np.random.default_rng(ANCHOR_CONFIG["reference_seed"]).choice(
-        eligible, size=n_ref, replace=False))
-    ref_c = np.empty(n_ref)
-    pivot_sum = np.zeros(n)
-    cases = _stability_cases(study_radius_m) if stability else []
-    case_inside = np.zeros((n, len(cases)), dtype=bool)
-    for k, case in enumerate(cases):
-        case_inside[:, k] = np.hypot(xy[:, 0] - case["dx"], xy[:, 1] - case["dy"]) <= case["radius"]
-    case_float = case_inside.astype(float)
-    # Two strata of destinations for the perturbed circles: the base circle (the pivots
-    # above) and the ring just outside it, which a x1.2 or shifted circle pulls in. Sampling
-    # only the base circle would leave mass outside it invisible to the probe.
-    outer_pool = (np.flatnonzero((radial_distance > study_radius_m) & case_inside.any(axis=1))
-                  if cases else np.empty(0, dtype=int))
-    n_out = min(len(outer_pool), int(ANCHOR_CONFIG["stability_outer_nodes"]))
-    out_nodes = (np.sort(np.random.default_rng(ANCHOR_CONFIG["reference_seed"] + 1).choice(
-        outer_pool, size=n_out, replace=False)) if n_out else np.empty(0, dtype=int))
-    sources = np.concatenate((ref_nodes, out_nodes)).astype(int)
-    case_pivot_sum = np.zeros((n, len(cases)))   # S1: sum over base pivots inside each circle
-    case_outer_sum = np.zeros((n, len(cases)))   # S2: same over ring pivots
-    case_ref_sum = np.zeros((len(sources), len(cases)))
-    # Distances from each exact row to every case's destinations: a by-product of
-    # the base pass, so the probe re-runs Dijkstra only for rows it has not seen.
-    case_sums: Dict[int, np.ndarray] = {}
     use_fast_dijkstra = bool(HAS_FAST and csgraph_dijkstra is _ORIG_CSGRAPH_DIJKSTRA)
-    eligible_mask = np.zeros(n, dtype=bool)
-    eligible_mask[eligible] = True
-    if use_fast_dijkstra:
-        source_is_base = np.arange(len(sources)) < n_ref
-        elig_sums, cr_all, p_sum, cp_sum, co_sum = _fast.anchor_dijkstra_fast(
-            matrix.indptr, matrix.indices, matrix.data,
-            sources, source_is_base, eligible_mask, case_inside, n, True,
-        )
-        if n_ref > 0:
-            ref_c[:] = (n_destinations - 1) / elig_sums[:n_ref]
-        pivot_sum = p_sum
-        if cases:
-            case_pivot_sum = cp_sum
-            case_outer_sum = co_sum
-            case_ref_sum[:] = cr_all
-            case_sums.update((int(i), row) for i, row in zip(sources, cr_all))
-    else:
-        filled = 0
-        for part, rows_d in _dijkstra_batches(matrix, sources):
-            position = np.arange(filled, filled + len(part))
-            is_base = position < n_ref
-            if is_base.any():
-                ref_c[position[is_base]] = (n_destinations - 1) / rows_d[is_base][:, eligible].sum(axis=1)
-                pivot_sum += rows_d[is_base].sum(axis=0)
-            if cases:  # per-case sums over the pivots that fall inside each perturbed circle
-                if is_base.any():
-                    case_pivot_sum += rows_d[is_base].T @ case_float[part[is_base]]
-                if (~is_base).any():
-                    case_outer_sum += rows_d[~is_base].T @ case_float[part[~is_base]]
-                chunk = rows_d @ case_float
-                case_ref_sum[position] = chunk
-                case_sums.update((int(i), row) for i, row in zip(part, chunk))
-            filled += len(part)
-    ref_mean, ref_std = float(ref_c.mean()), float(ref_c.std())
 
-    # Stratified (Horvitz-Thompson) estimate of the summed distance to each case's
-    # destinations: sum_u d(v,u) ~ (n1/k1) S1 + (n2/k2) S2, with n_j the nodes of stratum
-    # j inside the circle and k_j the pivots of that stratum inside it.
-    case_sum_hat = np.zeros((n, len(cases)))
-    case_norm = []
-    for k in range(len(cases)):
-        n1c = int(case_inside[eligible, k].sum())
-        n2c = int(case_inside[outer_pool, k].sum()) if len(outer_pool) else 0
-        k1c = int(case_inside[ref_nodes, k].sum())
-        k2c = int(case_inside[out_nodes, k].sum()) if n_out else 0
-        w1 = n1c / k1c if k1c else 0.0
-        w2 = n2c / k2c if k2c else 0.0
-        if n2c and not k2c and k1c:       # no ring pivot inside: borrow the base mean distance
-            w2 = n2c / k1c
-            case_sum_hat[:, k] = w1 * case_pivot_sum[:, k] + w2 * case_pivot_sum[:, k]
-        elif n1c and not k1c and k2c:
-            w1 = n1c / k2c
-            case_sum_hat[:, k] = w1 * case_outer_sum[:, k] + w2 * case_outer_sum[:, k]
-        else:
-            case_sum_hat[:, k] = w1 * case_pivot_sum[:, k] + w2 * case_outer_sum[:, k]
-        # Per-case normaliser: exact closeness of the pivots inside the circle, weighted by
-        # how many destinations each one represents.
-        members = np.concatenate((ref_nodes[case_inside[ref_nodes, k]], out_nodes[case_inside[out_nodes, k]]))
-        weights_k = np.concatenate((np.full(k1c, w1), np.full(k2c, w2)))
-        pos_k = np.concatenate((np.flatnonzero(case_inside[ref_nodes, k]),
-                                n_ref + np.flatnonzero(case_inside[out_nodes, k]))) if len(members) else np.empty(0, int)
-        if len(members) > 1 and weights_k.sum() > 0:
-            c_k = (n1c + n2c - 1) / np.maximum(case_ref_sum[pos_k, k], 1e-9)
-            mu = float(np.average(c_k, weights=weights_k))
-            var = float(np.average((c_k - mu) ** 2, weights=weights_k))
-            case_norm.append((mu, var ** 0.5))
-        else:
-            case_norm.append((ref_mean, ref_std))
-    exact_c: Dict[int, float] = {int(p): float(c) for p, c in zip(ref_nodes, ref_c)}
-    pivots_done = time.perf_counter()
+    def _compute_anchors() -> Dict[str, Any]:
+        net = _road_network(graph)
+        nodes, matrix, lonlat = net["nodes"], net["matrix"], net["lonlat"]
+        n = len(nodes)
+        if (not np.isfinite(lonlat).all() or (np.abs(lonlat[:, 0]) > 180).any()
+                or (np.abs(lonlat[:, 1]) > 90).any()):
+            raise ValueError("Invalid road node coordinates.")
+        projection = _anchor_projection(*study_center)
+        xy = np.column_stack(projection.transform(lonlat[:, 0], lonlat[:, 1]))
+        radial_distance = np.linalg.norm(xy, axis=1)
+        eligible = np.flatnonzero(radial_distance <= study_radius_m)
+        if len(eligible) < 2:
+            raise ValueError("Fewer than two connected road nodes inside the study circle.")
+        prep_done = time.perf_counter()
 
-    def ensure_exact(candidates):
-        """Exact closeness for every candidate lacking it (one shared row each)."""
-        missing = [int(i) for i in candidates if int(i) not in exact_c]
-        if use_fast_dijkstra and missing:
-            miss_arr = np.asarray(missing, dtype=np.int32)
-            es, cr, _, _, _ = _fast.anchor_dijkstra_fast(
-                matrix.indptr, matrix.indices, matrix.data,
-                miss_arr, np.zeros(len(miss_arr), dtype=np.uint8),
-                eligible_mask, case_inside, n, False,
-            )
-            for i, s_val in zip(missing, es):
-                exact_c[i] = float((n_destinations - 1) / s_val)
-            if cases:
-                case_sums.update((i, row) for i, row in zip(missing, cr))
-            return len(missing)
-        for part, rows_d in _dijkstra_batches(matrix, missing):
-            for i, c in zip(part, (n_destinations - 1) / rows_d[:, eligible].sum(axis=1)):
-                exact_c[int(i)] = float(c)
-            if cases:
-                case_sums.update((int(i), row) for i, row in zip(part, rows_d @ case_float))
-        return len(missing)
+        degrees = np.diff(matrix.indptr).astype(float)  # distinct neighbours (no parallels)
+        junctions = np.flatnonzero(degrees >= 3)
+        composite_pool = eligible[degrees[eligible] >= 3]
+        junction_fallback = len(composite_pool) == 0
+        if junction_fallback:
+            composite_pool = eligible
+        pools = {"composite": composite_pool, "closeness": eligible}
+        density = np.zeros(n)
+        density_nodes = np.arange(n) if stability else eligible  # perturbed circles reach outside
+        if len(junctions):
+            # Inclusive radius with a sub-micrometre tolerance: lattice points that sit
+            # exactly on the circle land at 500 ± 1e-9 m after the CRS round trip, so a
+            # bare "<= 500" would depend on pyproj/libm rounding rather than geometry.
+            density[density_nodes] = cKDTree(xy[junctions]).query_ball_point(
+                xy[density_nodes], ANCHOR_CONFIG["density_radius_m"] + 1e-6, return_length=True)
+        # Diagnostics (and the Closeness-100% record): share of the inside maximum.
+        degree_norm = degrees / max(float(degrees[eligible].max()), 1.0)
+        density_norm = density / max(float(density[eligible].max()), 1.0)
 
-    def closeness_component(c, objective, norm=None):
-        """Closeness mapped onto 0..1 (scalar or array), fixed for the whole search."""
-        if objective == "closeness":
-            return c / (c + 1.0 / study_radius_m)
-        mean, std = norm if norm is not None else (ref_mean, ref_std)
-        if std <= 0:
-            return np.full_like(np.asarray(c, dtype=float), 0.5)
-        return ndtr((c - mean) / std)
+        def midrank(values, pool_nodes):
+            """Mid-rank percentile of each value within ``pool_nodes``, in (0, 1)."""
+            pool = np.sort(values[pool_nodes])
+            return (np.searchsorted(pool, values, side="left")
+                    + np.searchsorted(pool, values, side="right")) / (2.0 * len(pool))
 
-    def components(i, objective):
-        c = exact_c[i]
-        cn = float(closeness_component(c, objective))
-        if objective == "closeness":
-            dn, jn = float(degree_norm[i]), float(density_norm[i])
-            score = cn
-        else:
-            dn, jn = float(degree_rank[i]), float(density_rank[i])
-            score = (weights["closeness"] * cn
-                     + weights["degree"] * dn + weights["density"] * jn)
-        return {"score": float(score), "closeness": float(c), "closeness_norm": cn,
-                "degree_norm": dn, "density_norm": jn,
-                "degree": int(degrees[i]), "junction_count": int(density[i])}
+        degree_rank = midrank(degrees, composite_pool)
+        density_rank = midrank(density, composite_pool)
+        weights = {"closeness": 0.50, "degree": 0.30, "density": 0.20}
+        n_destinations = len(eligible)
+        rows_budget = int(max_rows) if max_rows else int(np.clip(
+            ANCHOR_CONFIG["max_row_nodes"] // n, ANCHOR_CONFIG["min_rows"], ANCHOR_CONFIG["max_rows"]))
 
-    def best_of(candidates, objective):
-        # Scores are quantised so mathematically tied nodes stay tied whatever the
-        # summation order or library version; the lowest node index then wins.
-        return max((int(i) for i in candidates),
-                   key=lambda i: (round(components(i, objective)["score"], 12), -i))
-
-    def probe(objective, base_winner):
-        """Indicative drift of the anchor under rescaled / shifted study circles."""
-        # Candidates are every junction (all nodes for Closeness 100%) inside each
-        # perturbed circle, not just those of the base circle: a x1.2 or shifted circle
-        # can have its best node outside the base one.
-        pool = (np.flatnonzero(degrees >= 3)
-                if objective == "composite" and not junction_fallback else np.arange(n))
-        picks: List[np.ndarray] = []
-        case_ranks: List[Tuple[np.ndarray, np.ndarray]] = []
-        for k in range(len(cases)):
-            inside = case_inside[pool, k]
-            cand = pool[inside]
-            if objective == "composite" and len(cand):
-                # degree/density percentiles are re-taken inside each perturbed circle
-                case_ranks.append((midrank(degrees, cand), midrank(density, cand)))
-            else:
-                case_ranks.append((degree_rank, density_rank))
-            if not len(cand):
-                picks.append(cand)
-                continue
-            n_case = int(case_inside[:, k].sum())
-            approx_c = (n_case - 1) / np.maximum(case_sum_hat[cand, k], 1e-9)
-            if objective == "closeness":
-                approx = approx_c
-            else:
-                approx = (weights["closeness"] * closeness_component(approx_c, objective, case_norm[k])
-                          + weights["degree"] * case_ranks[k][0][cand]
-                          + weights["density"] * case_ranks[k][1][cand])
-            order = np.lexsort((cand, -approx))
-            picks.append(cand[order[:int(ANCHOR_CONFIG["stability_top_m"])]])
-        needed = sorted({int(i) for pick in picks for i in pick} - case_sums.keys())
-        if use_fast_dijkstra and needed:
-            need_arr = np.asarray(needed, dtype=np.int32)
-            _, cr, _, _, _ = _fast.anchor_dijkstra_fast(
-                matrix.indptr, matrix.indices, matrix.data,
-                need_arr, np.zeros(len(need_arr), dtype=np.uint8),
-                eligible_mask, case_inside, n, False,
-            )
-            case_sums.update((i, row) for i, row in zip(needed, cr))
-        else:
-            for part, rows_d in _dijkstra_batches(matrix, needed):
-                case_sums.update((int(i), row) for i, row in zip(part, rows_d @ case_float))
-        reach_limit = float(radial_distance.max())
-        out = []
+        # Fixed reference sample of destinations (constant seed): exact closeness
+        # calibrates the composite normaliser and the summed distance rows rank every
+        # candidate by pivot closeness. Its rows are shared, never recomputed.
+        # The sample size is a property of the graph, not of the run: it fixes the composite
+        # normaliser, so it must not move with ``max_rows`` or the objective would change
+        # between a certified run and a screened one. Huge graphs use fewer pivots (their
+        # rows cost the most) — at 100k nodes that is ~half of the previous pivot time.
+        ref_target = float(ANCHOR_CONFIG["reference_nodes"])
+        if n > ANCHOR_CONFIG["reference_shrink_above_nodes"]:
+            ref_target = max(float(ANCHOR_CONFIG["reference_min_nodes"]),
+                             ref_target * (ANCHOR_CONFIG["reference_shrink_above_nodes"] / n) ** 0.5)
+        n_ref = min(n_destinations, int(round(ref_target)))
+        ref_nodes = np.sort(np.random.default_rng(ANCHOR_CONFIG["reference_seed"]).choice(
+            eligible, size=n_ref, replace=False))
+        ref_c = np.empty(n_ref)
+        pivot_sum = np.zeros(n)
+        cases = _stability_cases(study_radius_m) if stability else []
+        case_inside = np.zeros((n, len(cases)), dtype=bool)
         for k, case in enumerate(cases):
-            n_dest = int(case_inside[:, k].sum())
-            best, best_key = None, None
-            for i in picks[k]:
-                i = int(i)
-                c = (n_dest - 1) / case_sums[i][k] if case_sums[i][k] > 0 else 0.0
-                if objective == "closeness":
-                    score = c
-                else:
-                    score = (weights["closeness"] * float(closeness_component(c, objective, case_norm[k]))
-                             + weights["degree"] * float(case_ranks[k][0][i])
-                             + weights["density"] * float(case_ranks[k][1][i]))
-                if best_key is None or (round(score, 12), -i) > best_key:
-                    best, best_key = i, (round(score, 12), -i)
-            if best is None:
-                out.append({"case": case["case"], "drift_m": None, "node_id": None})
-                continue
-            drift = calculate_distance_meters(
-                lonlat[base_winner, 1], lonlat[base_winner, 0], lonlat[best, 1], lonlat[best, 0])
-            out.append({"case": case["case"], "drift_m": float(drift), "node_id": str(nodes[best]),
-                        "lat": float(lonlat[best, 1]), "lon": float(lonlat[best, 0]),
-                        "covered": bool(np.hypot(case["dx"], case["dy"]) + case["radius"] <= reach_limit)})
-        drifts = [c["drift_m"] for c in out if c["drift_m"] is not None]
-        if not drifts:
-            return None
-        worst = max(drifts)
-        ratio = worst / study_radius_m
-        level = ("stable" if ratio <= ANCHOR_CONFIG["stability_ok_ratio"]
-                 else "check" if ratio <= ANCHOR_CONFIG["stability_warn_ratio"] else "unstable")
-        return {"method": "pivot-screen + exact top-M per case (per-case pivot normaliser)",
-                "indicative": True, "cases": out, "max_drift_m": float(worst),
-                "median_drift_m": float(np.median(drifts)), "max_drift_ratio": float(ratio),
-                "level": level}
-
-    def solve(objective):
-        """Exhaustive when the pool fits the row budget, else screen + refine."""
-        pool = pools[objective]
-        screening = None
-        if len(pool) <= rows_budget:
-            ensure_exact(pool)
-            winner = best_of(pool, objective)
-            certified, refined = True, True
-        else:
-            k_eff = n_ref - np.isin(pool, ref_nodes).astype(float)  # a pivot skips d(p,p)=0
-            approx_c = k_eff / np.maximum(pivot_sum[pool], 1e-9)
-            if objective == "closeness":
-                approx_score = approx_c
-            else:
-                approx_score = (weights["closeness"] * closeness_component(approx_c, objective)
-                                + weights["degree"] * degree_rank[pool]
-                                + weights["density"] * density_rank[pool])
-            top_k = min(int(ANCHOR_CONFIG["screen_top_k"]), rows_budget)
-            order = np.lexsort((pool, -approx_score))  # score desc, node index asc
-            chosen = [int(pool[j]) for j in order[:top_k]]
-            extra = ensure_exact(chosen)
-            tree = cKDTree(xy[pool])
-            pool_set = set(pool.tolist())
-            # every pool node that already has an exact row competes (pivots, and the
-            # other objective's exhaustive pass), not only this objective's own picks
-            scored = [i for i in exact_c if i in pool_set]
-            current = best_of(scored, objective)
-            refined = False
-            for _ in range(int(ANCHOR_CONFIG["refine_iterations"])):
-                around = [current] + [int(pool[j]) for j in
-                                      tree.query_ball_point(xy[current], final_radius_m)]
-                fresh = len([i for i in around if i not in exact_c])
-                if extra + fresh > rows_budget:
-                    break
-                extra += ensure_exact(around)
-                best = best_of(around, objective)
-                if components(best, objective)["score"] > components(current, objective)["score"] + 1e-12:
-                    current = best
-                else:
-                    refined = True
-                    break
-            winner, certified = current, False
-            screening = {"pivots": n_ref, "screened_top_k": len(chosen),
-                         "extra_rows": extra, "refine_converged": refined}
-
-        anchor = dict(
-            {"node_id": str(nodes[winner]), "lat": float(lonlat[winner, 1]),
-             "lon": float(lonlat[winner, 0]), **components(winner, objective)},
-            source=("Automated CBD Anchor — Closeness 100%"
-                    if objective == "closeness" else "Automated CBD Anchor"),
+            case_inside[:, k] = np.hypot(xy[:, 0] - case["dx"], xy[:, 1] - case["dy"]) <= case["radius"]
+        case_float = case_inside.astype(float)
+        # Two strata of destinations for the perturbed circles: the base circle (the pivots
+        # above) and the ring just outside it, which a x1.2 or shifted circle pulls in. Sampling
+        # only the base circle would leave mass outside it invisible to the probe.
+        outer_pool = (np.flatnonzero((radial_distance > study_radius_m) & case_inside.any(axis=1))
+                      if cases else np.empty(0, dtype=int))
+        n_out = min(len(outer_pool), int(ANCHOR_CONFIG["stability_outer_nodes"]))
+        out_nodes = (np.sort(np.random.default_rng(ANCHOR_CONFIG["reference_seed"] + 1).choice(
+            outer_pool, size=n_out, replace=False)) if n_out else np.empty(0, dtype=int))
+        sources = np.concatenate((ref_nodes, out_nodes)).astype(int)
+        case_pivot_sum = np.zeros((n, len(cases)))   # S1: sum over base pivots inside each circle
+        case_outer_sum = np.zeros((n, len(cases)))   # S2: same over ring pivots
+        case_ref_sum = np.zeros((len(sources), len(cases)))
+        # Distances from each exact row to every case's destinations: a by-product of
+        # the base pass, so the probe re-runs Dijkstra only for rows it has not seen.
+        case_sums: Dict[int, np.ndarray] = {}
+        eligible_mask = np.zeros(n, dtype=bool)
+        eligible_mask[eligible] = True
+        anchor_solver = (
+            _fast.AnchorPeeledSolver(matrix.indptr, matrix.indices, matrix.data, eligible_mask, case_inside, n)
+            if (use_fast_dijkstra and n >= 16)
+            else None
         )
-        warnings = []
-        if not certified:
-            warnings.append(
-                f"กราฟเกินงบตรวจครบทุกโหนด: คัดผู้สมัครด้วย pivot closeness ({screening['pivots']} จุด) "
-                f"แล้วประเมินแม่นยำ {screening['screened_top_k']} อันดับแรกและไต่ต่อเฉพาะที่ — "
-                "เสถียร (ไม่ขึ้นกับ seed) แต่ไม่รับรอง global optimum")
-        if net["components"] > 1:
-            warnings.append(f"ใช้ component ใหญ่ที่สุด; ตัด {net['total_nodes'] - n} โหนดที่ไม่เชื่อมต่อ")
-        boundary_margin = float(study_radius_m - radial_distance[winner])
-        if boundary_margin < ANCHOR_CONFIG["boundary_warn_ratio"] * study_radius_m:
-            warnings.append("Anchor ใกล้ขอบพื้นที่ศึกษา: ควรขยายพื้นที่แล้วเปรียบเทียบผล")
-        if objective == "composite" and junction_fallback:
-            warnings.append("ไม่พบทางแยกในพื้นที่ศึกษา: ใช้โหนดถนนทั่วไปเป็นผู้สมัคร Anchor แทน")
-
-        # Report the weights that actually move the ranking, not only the nominal ones.
-        if objective == "composite":
-            spread_c = (float(ndtr((ref_c - ref_mean) / ref_std).std()) if ref_std > 0 else 0.0)
-            influence = {
-                "closeness": weights["closeness"] * spread_c,
-                "degree": weights["degree"] * float(degree_rank[composite_pool].std()),
-                "density": weights["density"] * float(density_rank[composite_pool].std()),
-            }
-            total_influence = sum(influence.values())
-            effective = {k: (v / total_influence if total_influence > 0 else weights[k])
-                         for k, v in influence.items()}
-            win = components(winner, objective)
-            contribution = {
-                "closeness": weights["closeness"] * win["closeness_norm"] / win["score"],
-                "degree": weights["degree"] * win["degree_norm"] / win["score"],
-                "density": weights["density"] * win["density_norm"] / win["score"],
-            } if win["score"] > 0 else dict(weights)
-            scoring = "rank-v2"
-            nominal = dict(weights)
-            normalisation = {
-                "closeness": {"type": "normal-cdf-z", "mean": ref_mean, "std": ref_std,
-                              "reference_nodes": n_ref},
-                "degree": {"type": "mid-rank-percentile", "pool": len(composite_pool)},
-                "density": {"type": "mid-rank-percentile", "pool": len(composite_pool)},
-            }
+        if use_fast_dijkstra:
+            source_is_base = np.arange(len(sources)) < n_ref
+            if anchor_solver is not None:
+                elig_sums, cr_all, p_sum, cp_sum, co_sum = anchor_solver.query(sources, source_is_base, True)
+            else:
+                elig_sums, cr_all, p_sum, cp_sum, co_sum = _fast.anchor_dijkstra_fast(
+                    matrix.indptr, matrix.indices, matrix.data,
+                    sources, source_is_base, eligible_mask, case_inside, n, True,
+                )
+            if n_ref > 0:
+                ref_c[:] = (n_destinations - 1) / elig_sums[:n_ref]
+            pivot_sum = p_sum
+            if cases:
+                case_pivot_sum = cp_sum
+                case_outer_sum = co_sum
+                case_ref_sum[:] = cr_all
+                case_sums.update((int(i), row) for i, row in zip(sources, cr_all))
         else:
-            effective = nominal = contribution = {"closeness": 1.0, "degree": 0.0, "density": 0.0}
-            scoring = "closeness-bounded"
-            normalisation = {"closeness": {"type": "C/(C+1/study_radius)"}}
+            filled = 0
+            for part, rows_d in _dijkstra_batches(matrix, sources):
+                position = np.arange(filled, filled + len(part))
+                is_base = position < n_ref
+                if is_base.any():
+                    ref_c[position[is_base]] = (n_destinations - 1) / rows_d[is_base][:, eligible].sum(axis=1)
+                    pivot_sum += rows_d[is_base].sum(axis=0)
+                if cases:  # per-case sums over the pivots that fall inside each perturbed circle
+                    if is_base.any():
+                        case_pivot_sum += rows_d[is_base].T @ case_float[part[is_base]]
+                    if (~is_base).any():
+                        case_outer_sum += rows_d[~is_base].T @ case_float[part[~is_base]]
+                    chunk = rows_d @ case_float
+                    case_ref_sum[position] = chunk
+                    case_sums.update((int(i), row) for i, row in zip(part, chunk))
+                filled += len(part)
+        ref_mean, ref_std = float(ref_c.mean()), float(ref_c.std())
 
-        method = "exact-scipy" if certified else "pivot-screened-exact-scipy"
-        if objective == "closeness":
-            method += "-closeness-100"
-        stability_result = probe(objective, winner) if cases else None
-        if stability_result and stability_result["level"] != "stable":
-            warnings.append(
-                f"Anchor ขยับได้ถึง {stability_result['max_drift_m']:.0f} ม. "
-                f"({stability_result['max_drift_ratio']:.0%} ของรัศมี) เมื่อวงศึกษาเปลี่ยน ±20% — "
-                "ผลขึ้นกับวงที่เลือก (ประมาณการ)")
-        return {
-            "anchor": anchor, "converged": bool(refined), "method": method,
-            "objective": objective, "density_source": "road-junctions-only",
-            "globally_certified": certified,
-            "certification": ("exhaustive-fixed-objective" if certified
-                              else "pivot-screened-exact-top-k"),
-            "screening": screening, "scoring": scoring, "nominal_weights": dict(nominal),
-            "effective_weights": dict(effective), "winner_contribution": dict(contribution),
-            "normalisation": normalisation,
-            "study_center": list(study_center), "study_radius_m": study_radius_m,
-            "evaluated_nodes": int(sum(1 for i in pool if int(i) in exact_c)),
-            "graph_nodes": n, "candidate_nodes": int(len(pool)),
-            "junction_fallback": bool(objective == "composite" and junction_fallback),
-            "destination_nodes": int(n_destinations), "boundary_margin_m": boundary_margin,
-            "warnings": warnings, "stability": stability_result,
-        }
+        # Stratified (Horvitz-Thompson) estimate of the summed distance to each case's
+        # destinations: sum_u d(v,u) ~ (n1/k1) S1 + (n2/k2) S2, with n_j the nodes of stratum
+        # j inside the circle and k_j the pivots of that stratum inside it.
+        case_sum_hat = np.zeros((n, len(cases)))
+        case_norm = []
+        for k in range(len(cases)):
+            n1c = int(case_inside[eligible, k].sum())
+            n2c = int(case_inside[outer_pool, k].sum()) if len(outer_pool) else 0
+            k1c = int(case_inside[ref_nodes, k].sum())
+            k2c = int(case_inside[out_nodes, k].sum()) if n_out else 0
+            w1 = n1c / k1c if k1c else 0.0
+            w2 = n2c / k2c if k2c else 0.0
+            if n2c and not k2c and k1c:       # no ring pivot inside: borrow the base mean distance
+                w2 = n2c / k1c
+                case_sum_hat[:, k] = w1 * case_pivot_sum[:, k] + w2 * case_pivot_sum[:, k]
+            elif n1c and not k1c and k2c:
+                w1 = n1c / k2c
+                case_sum_hat[:, k] = w1 * case_outer_sum[:, k] + w2 * case_outer_sum[:, k]
+            else:
+                case_sum_hat[:, k] = w1 * case_pivot_sum[:, k] + w2 * case_outer_sum[:, k]
+            # Per-case normaliser: exact closeness of the pivots inside the circle, weighted by
+            # how many destinations each one represents.
+            members = np.concatenate((ref_nodes[case_inside[ref_nodes, k]], out_nodes[case_inside[out_nodes, k]]))
+            weights_k = np.concatenate((np.full(k1c, w1), np.full(k2c, w2)))
+            pos_k = np.concatenate((np.flatnonzero(case_inside[ref_nodes, k]),
+                                    n_ref + np.flatnonzero(case_inside[out_nodes, k]))) if len(members) else np.empty(0, int)
+            if len(members) > 1 and weights_k.sum() > 0:
+                c_k = (n1c + n2c - 1) / np.maximum(case_ref_sum[pos_k, k], 1e-9)
+                mu = float(np.average(c_k, weights=weights_k))
+                var = float(np.average((c_k - mu) ** 2, weights=weights_k))
+                case_norm.append((mu, var ** 0.5))
+            else:
+                case_norm.append((ref_mean, ref_std))
+        exact_c: Dict[int, float] = {int(p): float(c) for p, c in zip(ref_nodes, ref_c)}
+        pivots_done = time.perf_counter()
 
-    results = {objective: solve(objective) for objective in ("composite", "closeness")}
+        def ensure_exact(candidates):
+            """Exact closeness for every candidate lacking it (one shared row each)."""
+            missing = [int(i) for i in candidates if int(i) not in exact_c]
+            if use_fast_dijkstra and missing:
+                miss_arr = np.asarray(missing, dtype=np.int32)
+                zero_base = np.zeros(len(miss_arr), dtype=np.uint8)
+                if anchor_solver is not None:
+                    es, cr, _, _, _ = anchor_solver.query(miss_arr, zero_base, False)
+                else:
+                    es, cr, _, _, _ = _fast.anchor_dijkstra_fast(
+                        matrix.indptr, matrix.indices, matrix.data,
+                        miss_arr, zero_base, eligible_mask, case_inside, n, False,
+                    )
+                for i, s_val in zip(missing, es):
+                    exact_c[i] = float((n_destinations - 1) / s_val)
+                if cases:
+                    case_sums.update((i, row) for i, row in zip(missing, cr))
+                return len(missing)
+            for part, rows_d in _dijkstra_batches(matrix, missing):
+                for i, c in zip(part, (n_destinations - 1) / rows_d[:, eligible].sum(axis=1)):
+                    exact_c[int(i)] = float(c)
+                if cases:
+                    case_sums.update((int(i), row) for i, row in zip(part, rows_d @ case_float))
+            return len(missing)
 
-    def top_nodes(objective: str, limit: int) -> List[int]:
-        in_pool = set(pools[objective].tolist())
-        ranked = sorted((i for i in exact_c if i in in_pool),
-                        key=lambda i: (round(components(i, objective)["score"], 12), -i), reverse=True)
-        return ranked[:limit]
+        def closeness_component(c, objective, norm=None):
+            """Closeness mapped onto 0..1 (scalar or array), fixed for the whole search."""
+            if objective == "closeness":
+                return c / (c + 1.0 / study_radius_m)
+            mean, std = norm if norm is not None else (ref_mean, ref_std)
+            if std <= 0:
+                return np.full_like(np.asarray(c, dtype=float), 0.5)
+            return ndtr((c - mean) / std)
 
-    candidate_nodes: List[int] = []
-    for i in top_nodes("composite", ANCHOR_CONFIG["candidate_export"]) + top_nodes(
-            "closeness", ANCHOR_CONFIG["candidate_export"]):
-        if i not in candidate_nodes:
-            candidate_nodes.append(i)
-    composite_pool_set = set(composite_pool.tolist())
-    evidence_candidates = []
-    for i in candidate_nodes:
-        comp = components(i, "composite")
-        evidence_candidates.append({
-            "node_id": str(nodes[i]), "lat": float(lonlat[i, 1]), "lon": float(lonlat[i, 0]),
-            "composite_score": comp["score"], "closeness_norm": comp["closeness_norm"],
-            "degree": int(degrees[i]), "junction_count": int(density[i]),
-            "in_composite_pool": bool(i in composite_pool_set),
-        })
-    finished = time.perf_counter()
-    timings = {"prep_s": prep_done - started, "pivots_s": pivots_done - prep_done,
-               "exact_s": finished - pivots_done, "compute_s": finished - started}
-    for result in results.values():
-        result["compute_seconds"] = timings["compute_s"]
-        result["timings"] = timings
-    return {**results, "timings": timings, "rows_budget": rows_budget,
-            "evidence_candidates": evidence_candidates,
-            "graph": {"nodes": n, "edges": int(matrix.nnz // 2),
-                      "dropped_nodes": net["total_nodes"] - n},
-            "study_center": list(study_center), "study_radius_m": study_radius_m}
+        def components(i, objective):
+            c = exact_c[i]
+            cn = float(closeness_component(c, objective))
+            if objective == "closeness":
+                dn, jn = float(degree_norm[i]), float(density_norm[i])
+                score = cn
+            else:
+                dn, jn = float(degree_rank[i]), float(density_rank[i])
+                score = (weights["closeness"] * cn
+                         + weights["degree"] * dn + weights["density"] * jn)
+            return {"score": float(score), "closeness": float(c), "closeness_norm": cn,
+                    "degree_norm": dn, "density_norm": jn,
+                    "degree": int(degrees[i]), "junction_count": int(density[i])}
+
+        def best_of(candidates, objective):
+            # Scores are quantised so mathematically tied nodes stay tied whatever the
+            # summation order or library version; the lowest node index then wins.
+            return max((int(i) for i in candidates),
+                       key=lambda i: (round(components(i, objective)["score"], 12), -i))
+
+        def probe(objective, base_winner):
+            """Indicative drift of the anchor under rescaled / shifted study circles."""
+            # Candidates are every junction (all nodes for Closeness 100%) inside each
+            # perturbed circle, not just those of the base circle: a x1.2 or shifted circle
+            # can have its best node outside the base one.
+            pool = (np.flatnonzero(degrees >= 3)
+                    if objective == "composite" and not junction_fallback else np.arange(n))
+            picks: List[np.ndarray] = []
+            case_ranks: List[Tuple[np.ndarray, np.ndarray]] = []
+            for k in range(len(cases)):
+                inside = case_inside[pool, k]
+                cand = pool[inside]
+                if objective == "composite" and len(cand):
+                    # degree/density percentiles are re-taken inside each perturbed circle
+                    case_ranks.append((midrank(degrees, cand), midrank(density, cand)))
+                else:
+                    case_ranks.append((degree_rank, density_rank))
+                if not len(cand):
+                    picks.append(cand)
+                    continue
+                n_case = int(case_inside[:, k].sum())
+                approx_c = (n_case - 1) / np.maximum(case_sum_hat[cand, k], 1e-9)
+                if objective == "closeness":
+                    approx = approx_c
+                else:
+                    approx = (weights["closeness"] * closeness_component(approx_c, objective, case_norm[k])
+                              + weights["degree"] * case_ranks[k][0][cand]
+                              + weights["density"] * case_ranks[k][1][cand])
+                order = np.lexsort((cand, -approx))
+                picks.append(cand[order[:int(ANCHOR_CONFIG["stability_top_m"])]])
+            needed = sorted({int(i) for pick in picks for i in pick} - case_sums.keys())
+            if use_fast_dijkstra and needed:
+                need_arr = np.asarray(needed, dtype=np.int32)
+                zero_base = np.zeros(len(need_arr), dtype=np.uint8)
+                if anchor_solver is not None:
+                    _, cr, _, _, _ = anchor_solver.query(need_arr, zero_base, False)
+                else:
+                    _, cr, _, _, _ = _fast.anchor_dijkstra_fast(
+                        matrix.indptr, matrix.indices, matrix.data,
+                        need_arr, zero_base, eligible_mask, case_inside, n, False,
+                    )
+                case_sums.update((i, row) for i, row in zip(needed, cr))
+            else:
+                for part, rows_d in _dijkstra_batches(matrix, needed):
+                    case_sums.update((int(i), row) for i, row in zip(part, rows_d @ case_float))
+            reach_limit = float(radial_distance.max())
+            out = []
+            for k, case in enumerate(cases):
+                n_dest = int(case_inside[:, k].sum())
+                best, best_key = None, None
+                for i in picks[k]:
+                    i = int(i)
+                    c = (n_dest - 1) / case_sums[i][k] if case_sums[i][k] > 0 else 0.0
+                    if objective == "closeness":
+                        score = c
+                    else:
+                        score = (weights["closeness"] * float(closeness_component(c, objective, case_norm[k]))
+                                 + weights["degree"] * float(case_ranks[k][0][i])
+                                 + weights["density"] * float(case_ranks[k][1][i]))
+                    if best_key is None or (round(score, 12), -i) > best_key:
+                        best, best_key = i, (round(score, 12), -i)
+                if best is None:
+                    out.append({"case": case["case"], "drift_m": None, "node_id": None})
+                    continue
+                drift = calculate_distance_meters(
+                    lonlat[base_winner, 1], lonlat[base_winner, 0], lonlat[best, 1], lonlat[best, 0])
+                out.append({"case": case["case"], "drift_m": float(drift), "node_id": str(nodes[best]),
+                            "lat": float(lonlat[best, 1]), "lon": float(lonlat[best, 0]),
+                            "covered": bool(np.hypot(case["dx"], case["dy"]) + case["radius"] <= reach_limit)})
+            drifts = [c["drift_m"] for c in out if c["drift_m"] is not None]
+            if not drifts:
+                return None
+            worst = max(drifts)
+            ratio = worst / study_radius_m
+            level = ("stable" if ratio <= ANCHOR_CONFIG["stability_ok_ratio"]
+                     else "check" if ratio <= ANCHOR_CONFIG["stability_warn_ratio"] else "unstable")
+            return {"method": "pivot-screen + exact top-M per case (per-case pivot normaliser)",
+                    "indicative": True, "cases": out, "max_drift_m": float(worst),
+                    "median_drift_m": float(np.median(drifts)), "max_drift_ratio": float(ratio),
+                    "level": level}
+
+        def solve(objective):
+            """Exhaustive when the pool fits the row budget, else screen + refine."""
+            pool = pools[objective]
+            screening = None
+            if len(pool) <= rows_budget:
+                ensure_exact(pool)
+                winner = best_of(pool, objective)
+                certified, refined = True, True
+            else:
+                k_eff = n_ref - np.isin(pool, ref_nodes).astype(float)  # a pivot skips d(p,p)=0
+                approx_c = k_eff / np.maximum(pivot_sum[pool], 1e-9)
+                if objective == "closeness":
+                    approx_score = approx_c
+                else:
+                    approx_score = (weights["closeness"] * closeness_component(approx_c, objective)
+                                    + weights["degree"] * degree_rank[pool]
+                                    + weights["density"] * density_rank[pool])
+                top_k = min(int(ANCHOR_CONFIG["screen_top_k"]), rows_budget)
+                order = np.lexsort((pool, -approx_score))  # score desc, node index asc
+                chosen = [int(pool[j]) for j in order[:top_k]]
+                extra = ensure_exact(chosen)
+                tree = cKDTree(xy[pool])
+                pool_set = set(pool.tolist())
+                # every pool node that already has an exact row competes (pivots, and the
+                # other objective's exhaustive pass), not only this objective's own picks
+                scored = [i for i in exact_c if i in pool_set]
+                current = best_of(scored, objective)
+                refined = False
+                for _ in range(int(ANCHOR_CONFIG["refine_iterations"])):
+                    around = [current] + [int(pool[j]) for j in
+                                          tree.query_ball_point(xy[current], final_radius_m)]
+                    fresh = len([i for i in around if i not in exact_c])
+                    if extra + fresh > rows_budget:
+                        break
+                    extra += ensure_exact(around)
+                    best = best_of(around, objective)
+                    if components(best, objective)["score"] > components(current, objective)["score"] + 1e-12:
+                        current = best
+                    else:
+                        refined = True
+                        break
+                winner, certified = current, False
+                screening = {"pivots": n_ref, "screened_top_k": len(chosen),
+                             "extra_rows": extra, "refine_converged": refined}
+
+            anchor = dict(
+                {"node_id": str(nodes[winner]), "lat": float(lonlat[winner, 1]),
+                 "lon": float(lonlat[winner, 0]), **components(winner, objective)},
+                source=("Automated CBD Anchor — Closeness 100%"
+                        if objective == "closeness" else "Automated CBD Anchor"),
+            )
+            warnings = []
+            if not certified:
+                warnings.append(
+                    f"กราฟเกินงบตรวจครบทุกโหนด: คัดผู้สมัครด้วย pivot closeness ({screening['pivots']} จุด) "
+                    f"แล้วประเมินแม่นยำ {screening['screened_top_k']} อันดับแรกและไต่ต่อเฉพาะที่ — "
+                    "เสถียร (ไม่ขึ้นกับ seed) แต่ไม่รับรอง global optimum")
+            if net["components"] > 1:
+                warnings.append(f"ใช้ component ใหญ่ที่สุด; ตัด {net['total_nodes'] - n} โหนดที่ไม่เชื่อมต่อ")
+            boundary_margin = float(study_radius_m - radial_distance[winner])
+            if boundary_margin < ANCHOR_CONFIG["boundary_warn_ratio"] * study_radius_m:
+                warnings.append("Anchor ใกล้ขอบพื้นที่ศึกษา: ควรขยายพื้นที่แล้วเปรียบเทียบผล")
+            if objective == "composite" and junction_fallback:
+                warnings.append("ไม่พบทางแยกในพื้นที่ศึกษา: ใช้โหนดถนนทั่วไปเป็นผู้สมัคร Anchor แทน")
+
+            # Report the weights that actually move the ranking, not only the nominal ones.
+            if objective == "composite":
+                spread_c = (float(ndtr((ref_c - ref_mean) / ref_std).std()) if ref_std > 0 else 0.0)
+                influence = {
+                    "closeness": weights["closeness"] * spread_c,
+                    "degree": weights["degree"] * float(degree_rank[composite_pool].std()),
+                    "density": weights["density"] * float(density_rank[composite_pool].std()),
+                }
+                total_influence = sum(influence.values())
+                effective = {k: (v / total_influence if total_influence > 0 else weights[k])
+                             for k, v in influence.items()}
+                win = components(winner, objective)
+                contribution = {
+                    "closeness": weights["closeness"] * win["closeness_norm"] / win["score"],
+                    "degree": weights["degree"] * win["degree_norm"] / win["score"],
+                    "density": weights["density"] * win["density_norm"] / win["score"],
+                } if win["score"] > 0 else dict(weights)
+                scoring = "rank-v2"
+                nominal = dict(weights)
+                normalisation = {
+                    "closeness": {"type": "normal-cdf-z", "mean": ref_mean, "std": ref_std,
+                                  "reference_nodes": n_ref},
+                    "degree": {"type": "mid-rank-percentile", "pool": len(composite_pool)},
+                    "density": {"type": "mid-rank-percentile", "pool": len(composite_pool)},
+                }
+            else:
+                effective = nominal = contribution = {"closeness": 1.0, "degree": 0.0, "density": 0.0}
+                scoring = "closeness-bounded"
+                normalisation = {"closeness": {"type": "C/(C+1/study_radius)"}}
+
+            method = "exact-scipy" if certified else "pivot-screened-exact-scipy"
+            if objective == "closeness":
+                method += "-closeness-100"
+            stability_result = probe(objective, winner) if cases else None
+            if stability_result and stability_result["level"] != "stable":
+                warnings.append(
+                    f"Anchor ขยับได้ถึง {stability_result['max_drift_m']:.0f} ม. "
+                    f"({stability_result['max_drift_ratio']:.0%} ของรัศมี) เมื่อวงศึกษาเปลี่ยน ±20% — "
+                    "ผลขึ้นกับวงที่เลือก (ประมาณการ)")
+            return {
+                "anchor": anchor, "converged": bool(refined), "method": method,
+                "objective": objective, "density_source": "road-junctions-only",
+                "globally_certified": certified,
+                "certification": ("exhaustive-fixed-objective" if certified
+                                  else "pivot-screened-exact-top-k"),
+                "screening": screening, "scoring": scoring, "nominal_weights": dict(nominal),
+                "effective_weights": dict(effective), "winner_contribution": dict(contribution),
+                "normalisation": normalisation,
+                "study_center": list(study_center), "study_radius_m": study_radius_m,
+                "evaluated_nodes": int(sum(1 for i in pool if int(i) in exact_c)),
+                "graph_nodes": n, "candidate_nodes": int(len(pool)),
+                "junction_fallback": bool(objective == "composite" and junction_fallback),
+                "destination_nodes": int(n_destinations), "boundary_margin_m": boundary_margin,
+                "warnings": warnings, "stability": stability_result,
+            }
+
+        results = {objective: solve(objective) for objective in ("composite", "closeness")}
+
+        def top_nodes(objective: str, limit: int) -> List[int]:
+            in_pool = set(pools[objective].tolist())
+            ranked = sorted((i for i in exact_c if i in in_pool),
+                            key=lambda i: (round(components(i, objective)["score"], 12), -i), reverse=True)
+            return ranked[:limit]
+
+        candidate_nodes: List[int] = []
+        for i in top_nodes("composite", ANCHOR_CONFIG["candidate_export"]) + top_nodes(
+                "closeness", ANCHOR_CONFIG["candidate_export"]):
+            if i not in candidate_nodes:
+                candidate_nodes.append(i)
+        composite_pool_set = set(composite_pool.tolist())
+        evidence_candidates = []
+        for i in candidate_nodes:
+            comp = components(i, "composite")
+            evidence_candidates.append({
+                "node_id": str(nodes[i]), "lat": float(lonlat[i, 1]), "lon": float(lonlat[i, 0]),
+                "composite_score": comp["score"], "closeness_norm": comp["closeness_norm"],
+                "degree": int(degrees[i]), "junction_count": int(density[i]),
+                "in_composite_pool": bool(i in composite_pool_set),
+            })
+        finished = time.perf_counter()
+        timings = {"prep_s": prep_done - started, "pivots_s": pivots_done - prep_done,
+                   "exact_s": finished - pivots_done, "compute_s": finished - started}
+        for result in results.values():
+            result["compute_seconds"] = timings["compute_s"]
+            result["timings"] = timings
+        return {**results, "timings": timings, "rows_budget": rows_budget,
+                "evidence_candidates": evidence_candidates,
+                "graph": {"nodes": n, "edges": int(matrix.nnz // 2),
+                          "dropped_nodes": net["total_nodes"] - n},
+                "study_center": list(study_center), "study_radius_m": study_radius_m}
+
+    if use_fast_dijkstra and _fast is not None:
+        params_key = (
+            float(study_center[0]), float(study_center[1]), float(study_radius_m),
+            float(final_radius_m), max_rows, bool(stability),
+        )
+        return _fast.cached_find_cbd_anchors(graph, params_key, _compute_anchors)
+    return _compute_anchors()
 
 
 # ----------------------------------------------------------------------------
@@ -2897,9 +2925,14 @@ def edge_scores_by_pair(
     its keys. Looking such a dict up with a 2-tuple silently yields nothing.
     """
     pairs: Dict[Tuple[Any, Any], float] = {}
+    neg_inf = float("-inf")
     for key, value in scores.items():
-        pair = tuple(sorted(key[:2]))
-        if value > pairs.get(pair, float("-inf")):
+        u, v = key[0], key[1]
+        try:
+            pair = (u, v) if u <= v else (v, u)
+        except TypeError:
+            pair = tuple(sorted((u, v)))
+        if value > pairs.get(pair, neg_inf):
             pairs[pair] = value
     return pairs
 
@@ -2926,50 +2959,77 @@ def compute_golden_land_opportunities(
         return []
 
     weights = NETWORK_CONFIG["golden_land_weights"]
-    max_close = max(closeness_cent.values()) or 1.0
+    w_cl = weights["closeness"]
+    w_deg = weights["degree"]
+    w_ltb = weights["low_traffic_bonus"]
+    inv_max_close = 1.0 / (max(closeness_cent.values()) or 1.0)
 
     degree_dict = dict(graph.degree())
     max_degree = max(degree_dict.values()) if degree_dict else 1
     if max_degree <= 0:
         max_degree = 1
+    inv_max_degree = 1.0 / max_degree
 
     edge_betweenness_cent = edge_scores_by_pair(edge_betweenness_cent)
     max_bet = max(edge_betweenness_cent.values()) if edge_betweenness_cent else 1.0
     if max_bet <= 0:
         max_bet = 1.0
+    inv_max_bet = 1.0 / max_bet
 
     # Precompute mean adjacent edge-betweenness per node once.
-    # This avoids repeated ``graph.edges(node)`` scans for every node.
+    # Iterates graph._adj directly to avoid NetworkX EdgeView wrapper overhead.
     node_edge_score_sum: Dict[Any, float] = {}
     node_edge_count: Dict[Any, int] = {}
-    for u, v in graph.edges():
-        bet_norm = edge_betweenness_cent.get(tuple(sorted((u, v))), 0.0) / max_bet
-
-        node_edge_score_sum[u] = node_edge_score_sum.get(u, 0.0) + bet_norm
-        node_edge_count[u] = node_edge_count.get(u, 0) + 1
-
-        if u != v:
-            node_edge_score_sum[v] = node_edge_score_sum.get(v, 0.0) + bet_norm
-            node_edge_count[v] = node_edge_count.get(v, 0) + 1
+    bet_get = edge_betweenness_cent.get
+    is_directed = graph.is_directed()
+    is_multi = graph.is_multigraph()
+    adj = graph._adj
+    if is_directed:
+        for u, nbrs in adj.items():
+            u_sum = node_edge_score_sum.get(u, 0.0)
+            u_cnt = node_edge_count.get(u, 0)
+            for v, val in nbrs.items():
+                mult = len(val) if is_multi else 1
+                try:
+                    pair = (u, v) if u <= v else (v, u)
+                except TypeError:
+                    pair = tuple(sorted((u, v)))
+                bet_norm = bet_get(pair, 0.0) * inv_max_bet
+                u_sum += bet_norm * mult
+                u_cnt += mult
+                if u != v:
+                    node_edge_score_sum[v] = node_edge_score_sum.get(v, 0.0) + bet_norm * mult
+                    node_edge_count[v] = node_edge_count.get(v, 0) + mult
+            node_edge_score_sum[u] = u_sum
+            node_edge_count[u] = u_cnt
+    else:
+        for u, v in graph.edges():
+            try:
+                pair = (u, v) if u <= v else (v, u)
+            except TypeError:
+                pair = tuple(sorted((u, v)))
+            bet_norm = bet_get(pair, 0.0) * inv_max_bet
+            node_edge_score_sum[u] = node_edge_score_sum.get(u, 0.0) + bet_norm
+            node_edge_count[u] = node_edge_count.get(u, 0) + 1
+            if u != v:
+                node_edge_score_sum[v] = node_edge_score_sum.get(v, 0.0) + bet_norm
+                node_edge_count[v] = node_edge_count.get(v, 0) + 1
 
     ranked: List[Dict[str, Any]] = []
-    for node, data in graph.nodes(data=True):
-        close_norm = closeness_cent.get(node, 0.0) / max_close
-        degree_norm = degree_dict.get(node, 0) / max_degree
+    cl_get = closeness_cent.get
+    deg_get = degree_dict.get
+    cnt_get = node_edge_count.get
+    append = ranked.append
+    for node, data in graph._node.items():
+        close_norm = cl_get(node, 0.0) * inv_max_close
+        degree_norm = deg_get(node, 0) * inv_max_degree
 
-        edge_count = node_edge_count.get(node, 0)
-        if edge_count > 0:
-            edge_bet_norm = node_edge_score_sum[node] / edge_count
-        else:
-            edge_bet_norm = 0.0
+        edge_count = cnt_get(node, 0)
+        edge_bet_norm = (node_edge_score_sum[node] / edge_count) if edge_count > 0 else 0.0
 
         low_traffic_bonus = 1.0 - edge_bet_norm
-        score = (
-            weights["closeness"] * close_norm
-            + weights["degree"] * degree_norm
-            + weights["low_traffic_bonus"] * low_traffic_bonus
-        )
-        ranked.append(
+        score = w_cl * close_norm + w_deg * degree_norm + w_ltb * low_traffic_bonus
+        append(
             {
                 "node_id": int(node) if isinstance(node, int) else str(node),
                 "lat": data["y"],
@@ -3862,14 +3922,22 @@ def _load_graph_bytes(data: bytes) -> nx.MultiDiGraph:
     return graph
 
 
+_ORIG_LOAD_GRAPH_BYTES = _load_graph_bytes
+
+
 def load_graph_from_cache(cache_key: str) -> Optional[nx.MultiDiGraph]:
     """Load a cached OSM graph from disk (restricted unpickler; ``None`` if unsafe)."""
     cache_file = CACHE_DIR / f"osm_graph_{cache_key}.pkl"
     if cache_file.exists():
-        try:
-            return _load_graph_bytes(cache_file.read_bytes())
-        except Exception:
-            return None
+        def _load() -> Optional[nx.MultiDiGraph]:
+            try:
+                return _load_graph_bytes(cache_file.read_bytes())
+            except Exception:
+                return None
+
+        if _fast is not None and _load_graph_bytes is _ORIG_LOAD_GRAPH_BYTES:
+            return _fast.cached_disk_graph(cache_file, _load)
+        return _load()
     return None
 
 
@@ -4018,19 +4086,34 @@ def get_cache_stats() -> Dict[str, Any]:
     """Return ``{count, size_mb}`` for the disk cache."""
     if not CACHE_DIR.exists():
         return {"count": 0, "size_mb": 0.0}
-    cache_files = list(CACHE_DIR.glob("osm_graph_*.pkl"))
-    total_size = sum(f.stat().st_size for f in cache_files)
-    return {"count": len(cache_files), "size_mb": total_size / (1024 * 1024)}
+    count = 0
+    total_size = 0
+    try:
+        with os.scandir(CACHE_DIR) as entries:
+            for entry in entries:
+                name = entry.name
+                if name.startswith("osm_graph_") and name.endswith(".pkl"):
+                    try:
+                        total_size += entry.stat().st_size
+                        count += 1
+                    except OSError:
+                        pass
+    except OSError:
+        return {"count": 0, "size_mb": 0.0}
+    return {"count": count, "size_mb": total_size / (1024 * 1024)}
 
 
 def clear_disk_cache() -> None:
-    """Delete all cached OSM graphs."""
+    """Delete all cached OSM graphs and their footprint metadata sidecars."""
     if CACHE_DIR.exists():
-        for cache_file in CACHE_DIR.glob("osm_graph_*.pkl"):
-            try:
-                cache_file.unlink()
-            except Exception:
-                pass
+        for pattern in ("osm_graph_*.pkl", "osm_graph_*.json"):
+            for cache_file in CACHE_DIR.glob(pattern):
+                try:
+                    cache_file.unlink()
+                except Exception:
+                    pass
+    if _fast is not None:
+        _fast.clear_disk_graph_cache()
 
 
 def export_cache_as_zip() -> Optional[bytes]:
@@ -4390,6 +4473,9 @@ def compute_weighted_closeness(
     return closeness, method
 
 
+_ORIG_COMPUTE_WEIGHTED_CLOSENESS = compute_weighted_closeness
+
+
 def _compute_centrality_impl(
     polygon_wkt_str: str, network_type: str = "drive"
 ) -> Dict[str, Any]:
@@ -4413,30 +4499,49 @@ def _compute_centrality_impl(
 
     node_count = len(G.nodes)
     is_large_graph = node_count > NETWORK_CONFIG["large_graph_threshold"]
-
-    G_undir = _fast.undirected_length_graph(G) if _fast is not None else G.to_undirected()
-
-    # Closeness centrality — weighted 1-median บน LCC (แม่น/เสถียร/เร็ว)
-    closeness_cent, closeness_method = compute_weighted_closeness(G_undir)
-    max_close = max(closeness_cent.values()) if closeness_cent else 1.0
-
-    # Betweenness centrality (on undirected projection)
-    # กราฟใหญ่: ประมาณค่าด้วย k-source sampling (เร็วขึ้นหลายสิบเท่า,
-    # อันดับความสำคัญของถนนแทบไม่เปลี่ยน) — seed คงที่เพื่อผลซ้ำได้
     k_samples = min(NETWORK_CONFIG["betweenness_k_samples"], node_count) if is_large_graph else None
-    betweenness_cent: Optional[Dict[Any, float]] = (
-        _fast.edge_betweenness_for_multigraph(G_undir, k_samples=k_samples, seed=42)
-        if HAS_FAST else None
+
+    fused = (
+        _fast.closeness_and_betweenness_fast(
+            G,
+            k_samples=k_samples,
+            seed=42,
+            exact_closeness_threshold=NETWORK_CONFIG["closeness_exact_threshold"],
+            closeness_k_pivots=NETWORK_CONFIG["closeness_k_pivots"],
+        )
+        if (
+            HAS_FAST
+            and csgraph_dijkstra is _ORIG_CSGRAPH_DIJKSTRA
+            and compute_weighted_closeness is _ORIG_COMPUTE_WEIGHTED_CLOSENESS
+        )
+        else None
     )
-    if betweenness_cent is None:
-        if is_large_graph:
-            raw_bet: Dict[Any, float] = nx.edge_betweenness_centrality(
-                G_undir, k=k_samples, weight="length", seed=42
-            )
-        else:
-            raw_bet = nx.edge_betweenness_centrality(G_undir, weight="length")
-        # MultiGraph results are keyed (u, v, key); the lookups below use (u, v).
-        betweenness_cent = edge_scores_by_pair(raw_bet)
+    if fused is not None:
+        closeness_cent, closeness_method, betweenness_cent = fused
+    else:
+        G_undir = _fast.undirected_length_graph(G) if _fast is not None else G.to_undirected()
+
+        # Closeness centrality — weighted 1-median บน LCC (แม่น/เสถียร/เร็ว)
+        closeness_cent, closeness_method = compute_weighted_closeness(G_undir)
+
+        # Betweenness centrality (on undirected projection)
+        # กราฟใหญ่: ประมาณค่าด้วย k-source sampling (เร็วขึ้นหลายสิบเท่า,
+        # อันดับความสำคัญของถนนแทบไม่เปลี่ยน) — seed คงที่เพื่อผลซ้ำได้
+        betweenness_cent = (
+            _fast.edge_betweenness_for_multigraph(G_undir, k_samples=k_samples, seed=42)
+            if HAS_FAST else None
+        )
+        if betweenness_cent is None:
+            if is_large_graph:
+                raw_bet: Dict[Any, float] = nx.edge_betweenness_centrality(
+                    G_undir, k=k_samples, weight="length", seed=42
+                )
+            else:
+                raw_bet = nx.edge_betweenness_centrality(G_undir, weight="length")
+            # MultiGraph results are keyed (u, v, key); the lookups below use (u, v).
+            betweenness_cent = edge_scores_by_pair(raw_bet)
+
+    max_close = max(closeness_cent.values()) if closeness_cent else 1.0
     max_bet = max(betweenness_cent.values()) if betweenness_cent else 1.0
 
     # Public colormap registry (Matplotlib >= 3.5).
@@ -4445,36 +4550,64 @@ def _compute_centrality_impl(
     cmap_bet = None if plasma_lut is not None else matplotlib.colormaps["plasma"]
     w_base = NETWORK_CONFIG["edge_weight_base"]
     w_mult = NETWORK_CONFIG["edge_weight_multiplier"]
-    nodes_dict = G.nodes
+    nodes_dict = G._node
 
-    # ---- Build edge GeoJSON features ----
+    # ---- Build edge GeoJSON features (batch 2D LineString coordinate extraction) ----
+    raw_edges = list(G.edges(keys=True, data=True))
+    batched_coords: Dict[int, List[List[float]]] = {}
+    if HAS_SCIPY and raw_edges:
+        ls_geoms: List[Any] = []
+        ls_eidx: List[int] = []
+        for ei, (_u, _v, _k, data) in enumerate(raw_edges):
+            geom_obj = data.get("geometry")
+            if geom_obj is not None and getattr(geom_obj, "geom_type", None) == "LineString" and not getattr(geom_obj, "has_z", False):
+                ls_geoms.append(geom_obj)
+                ls_eidx.append(ei)
+        if ls_geoms:
+            all_c, g_idx = shapely.get_coordinates(ls_geoms, return_index=True)
+            counts = np.bincount(g_idx, minlength=len(ls_geoms))
+            starts = np.empty(len(ls_geoms) + 1, dtype=np.int64)
+            starts[0] = 0
+            np.cumsum(counts, out=starts[1:])
+            all_c_list = all_c.tolist()
+            starts_list = starts.tolist()
+            for gi, ei in enumerate(ls_eidx):
+                batched_coords[ei] = all_c_list[starts_list[gi]:starts_list[gi + 1]]
+
     edges_geojson: List[Dict[str, Any]] = []
-    for u, v, _k, data in G.edges(keys=True, data=True):
-        score = betweenness_cent.get((u, v) if u <= v else (v, u), 0.0)
-        norm_score = score / max_bet if max_bet > 0 else 0.0
+    edges_append = edges_geojson.append
+    bet_get = betweenness_cent.get
+    inv_max_bet = (1.0 / max_bet) if max_bet > 0 else 0.0
+    for ei, (u, v, _k, data) in enumerate(raw_edges):
+        score = bet_get((u, v) if u <= v else (v, u), 0.0)
+        norm_score = score * inv_max_bet
 
-        geom_obj = data.get("geometry")
-        if geom_obj is not None:
-            if getattr(geom_obj, "geom_type", None) == "LineString":
-                geom: Dict[str, Any] = {"type": "LineString", "coordinates": tuple(geom_obj.coords)}
-            else:
-                geom = mapping(geom_obj)
+        bc_pts = batched_coords.get(ei)
+        if bc_pts is not None:
+            geom: Dict[str, Any] = {"type": "LineString", "coordinates": bc_pts}
         else:
-            nu, nv = nodes_dict[u], nodes_dict[v]
-            geom = {
-                "type": "LineString",
-                "coordinates": [
-                    [nu["x"], nu["y"]],
-                    [nv["x"], nv["y"]],
-                ],
-            }
+            geom_obj = data.get("geometry")
+            if geom_obj is not None:
+                if getattr(geom_obj, "geom_type", None) == "LineString":
+                    geom = {"type": "LineString", "coordinates": tuple(geom_obj.coords)}
+                else:
+                    geom = mapping(geom_obj)
+            else:
+                nu, nv = nodes_dict[u], nodes_dict[v]
+                geom = {
+                    "type": "LineString",
+                    "coordinates": [
+                        [nu["x"], nu["y"]],
+                        [nv["x"], nv["y"]],
+                    ],
+                }
 
         if plasma_lut is not None:
             hex_color = plasma_lut[255 if norm_score >= 1.0 else (0 if norm_score <= 0.0 else int(norm_score * 256))]
         else:
             hex_color = colors.to_hex(cmap_bet(norm_score))
 
-        edges_geojson.append(
+        edges_append(
             {
                 "type": "Feature",
                 "geometry": geom,
@@ -4706,7 +4839,10 @@ def build_segment_network(graph: Any) -> SegmentNetwork:
     node_xy = _to_xy(node_lonlat[:, 0], node_lonlat[:, 1], lon0, lat0)
 
     edge_list = list(graph.edges(data=True))
-    geom_coords: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+    geom_spans: Dict[int, Tuple[int, int]] = {}
+    all_c = None
+    all_c_list: List[List[float]] = []
+    all_c_r_list: List[List[float]] = []
     if HAS_SCIPY and edge_list:
         geoms = []
         geom_eidx: List[int] = []
@@ -4717,35 +4853,48 @@ def build_segment_network(graph: Any) -> SegmentNetwork:
                 geom_eidx.append(ei)
         if geoms:
             all_c, g_idx = shapely.get_coordinates(geoms, return_index=True)
-            all_c_r = np.round(all_c, 6)
+            all_c_list = all_c.tolist()
+            all_c_r_list = np.round(all_c, 6).tolist()
             counts = np.bincount(g_idx, minlength=len(geoms))
             starts = np.empty(len(geoms) + 1, dtype=np.int64)
             starts[0] = 0
             np.cumsum(counts, out=starts[1:])
+            starts_list = starts.tolist()
             for gi, ei in enumerate(geom_eidx):
-                s0, s1 = int(starts[gi]), int(starts[gi + 1])
+                s0, s1 = starts_list[gi], starts_list[gi + 1]
                 if s1 - s0 >= 2:
-                    geom_coords[ei] = (all_c[s0:s1], all_c_r[s0:s1])
+                    geom_spans[ei] = (s0, s1)
 
+    node_ll_list = node_lonlat.tolist()
     node_ll_r = np.round(node_lonlat, 6).tolist()
     found: Dict[Tuple[Any, ...], Tuple[np.ndarray, Dict[str, Any]]] = {}
     for ei, (u, v, data) in enumerate(edge_list):
         iu, iv = index[u], index[v]
-        cached_pts = geom_coords.get(ei)
-        if cached_pts is not None:
-            pts, pts_r = cached_pts
-            pu, pv = node_lonlat[iu], node_lonlat[iv]
-            d0u = (pts[0, 0] - pu[0]) ** 2 + (pts[0, 1] - pu[1]) ** 2
-            d0v = (pts[0, 0] - pv[0]) ** 2 + (pts[0, 1] - pv[1]) ** 2
-            if d0u > d0v:
-                pts, pts_r = pts[::-1], pts_r[::-1]
+        span = geom_spans.get(ei)
+        if span is not None:
+            s0, s1 = span
+            p0x, p0y = all_c_list[s0]
+            ux, uy = node_ll_list[iu]
+            vx, vy = node_ll_list[iv]
+            d0u = (p0x - ux) ** 2 + (p0y - uy) ** 2
+            d0v = (p0x - vx) ** 2 + (p0y - vy) ** 2
+            rev = d0u > d0v
             if iu > iv:
-                iu, iv, pts, pts_r = iv, iu, pts[::-1], pts_r[::-1]
-            forward = tuple(pts_r.ravel().tolist())
+                iu, iv = iv, iu
+                rev = not rev
+            seg_r = all_c_r_list[s0:s1]
+            if rev:
+                seg_r = seg_r[::-1]
+            forward = tuple(c for pair in seg_r for c in pair)
             if iu == iv:
-                backward = tuple(pts_r[::-1].ravel().tolist())
+                backward = tuple(c for pair in seg_r[::-1] for c in pair)
                 if backward < forward:
-                    pts, forward = pts[::-1], backward
+                    rev = not rev
+                    forward = backward
+            key = (iu, iv, forward)
+            if key not in found:                     # the reverse twin of a two-way street
+                pts = all_c[s0:s1]
+                found[key] = (pts[::-1] if rev else pts, data)
         else:
             pts = _edge_lonlat(data, node_lonlat[iu], node_lonlat[iv])
             if iu > iv:
@@ -4763,9 +4912,9 @@ def build_segment_network(graph: Any) -> SegmentNetwork:
                     backward = tuple(np.round(pts[::-1], 6).ravel().tolist())
                     if backward < forward:
                         pts, forward = pts[::-1], backward
-        key = (iu, iv, forward)
-        if key not in found:                         # the reverse twin of a two-way street
-            found[key] = (pts, data)
+            key = (iu, iv, forward)
+            if key not in found:                     # the reverse twin of a two-way street
+                found[key] = (pts, data)
     if not found:
         raise ValueError("โครงข่ายถนนไม่มีเส้นถนนที่ใช้ได้")
 
@@ -5118,6 +5267,31 @@ def choice_index(ch: np.ndarray, td: np.ndarray, kind: str) -> np.ndarray:
     return np.log(ch + 1.0) / np.log(td / unit + ANALYSIS_CONFIG["nach_offset"])
 
 
+_ORIG_LOCAL_PASS = _local_pass
+_ORIG_GLOBAL_PASS = _global_pass
+_ORIG_STATE_MATRIX = state_matrix
+_ORIG_DIJKSTRA = dijkstra
+
+
+def _copy_analysis_result(src: AnalysisResult, elapsed_s: Optional[float] = None) -> AnalysisResult:
+    """Return a fresh :class:`AnalysisResult` with copied arrays so callers cannot mutate cached entries."""
+    meta = dict(src.meta)
+    if elapsed_s is not None:
+        meta["seconds"] = elapsed_s
+    return AnalysisResult(
+        kind=src.kind,
+        turn_deg=src.turn_deg,
+        radii=list(src.radii),
+        with_choice=src.with_choice,
+        nc={k: v.copy() for k, v in src.nc.items()},
+        td={k: v.copy() for k, v in src.td.items()},
+        choice={k: v.copy() for k, v in src.choice.items()},
+        integration={k: v.copy() for k, v in src.integration.items()},
+        choice_norm={k: v.copy() for k, v in src.choice_norm.items()},
+        meta=meta,
+    )
+
+
 def analyse_network(
     net: SegmentNetwork,
     kind: str = "angular",
@@ -5157,43 +5331,66 @@ def analyse_network(
     seed = int(ANALYSIS_CONFIG["seed"] if seed is None else seed)
 
     started = time.perf_counter()
-    finite = [r for r in wanted if r is not None]
-    total_ticks = net.n_segments * (1 if finite else 0)
-    if None in wanted:
-        sizes = np.bincount(net.seg_component)
-        total_ticks += int(sum(s if s <= max_exact else min(pivots, s) for s in sizes))
-    done = [0]
 
-    def tick() -> None:
-        done[0] += 1
-        if progress is not None and (done[0] % 25 == 0 or done[0] == total_ticks):
-            progress(min(done[0] / max(total_ticks, 1), 1.0), f"{done[0]:,}/{total_ticks:,} segment")
+    def _compute() -> AnalysisResult:
+        finite = [r for r in wanted if r is not None]
+        total_ticks = net.n_segments * (1 if finite else 0)
+        if None in wanted:
+            sizes = np.bincount(net.seg_component)
+            total_ticks += int(sum(s if s <= max_exact else min(pivots, s) for s in sizes))
+        done = [0]
 
-    depth_matrix = state_matrix(net, kind, topological_turn_deg)
-    result = AnalysisResult(kind=kind, turn_deg=float(topological_turn_deg), radii=list(wanted),
-                            with_choice=with_choice)
-    info: Dict[str, Any] = {"approximate": False, "pivots": 0, "sampled_components": 0}
-    if finite:
-        metric_matrix = depth_matrix if kind == "metric" else state_matrix(net, "metric")
-        for r, (nc, td, ch) in _local_pass(net, depth_matrix, metric_matrix, finite,
-                                           with_choice, tick).items():
-            result.nc[radius_key(r)], result.td[radius_key(r)] = nc, td
+        def tick() -> None:
+            done[0] += 1
+            if progress is not None and (done[0] % 25 == 0 or done[0] == total_ticks):
+                progress(min(done[0] / max(total_ticks, 1), 1.0), f"{done[0]:,}/{total_ticks:,} segment")
+
+        depth_matrix = state_matrix(net, kind, topological_turn_deg)
+        result = AnalysisResult(kind=kind, turn_deg=float(topological_turn_deg), radii=list(wanted),
+                                with_choice=with_choice)
+        info: Dict[str, Any] = {"approximate": False, "pivots": 0, "sampled_components": 0}
+        if finite:
+            metric_matrix = depth_matrix if kind == "metric" else state_matrix(net, "metric")
+            for r, (nc, td, ch) in _local_pass(net, depth_matrix, metric_matrix, finite,
+                                               with_choice, tick).items():
+                result.nc[radius_key(r)], result.td[radius_key(r)] = nc, td
+                if ch is not None:
+                    result.choice[radius_key(r)] = ch
+        if None in wanted:
+            nc, td, ch, info = _global_pass(net, depth_matrix, with_choice, max_exact, pivots, seed, tick)
+            result.nc["n"], result.td["n"] = nc, td
             if ch is not None:
-                result.choice[radius_key(r)] = ch
-    if None in wanted:
-        nc, td, ch, info = _global_pass(net, depth_matrix, with_choice, max_exact, pivots, seed, tick)
-        result.nc["n"], result.td["n"] = nc, td
-        if ch is not None:
-            result.choice["n"] = ch
-    for key in result.nc:
-        result.integration[key] = integration_index(result.nc[key], result.td[key], kind)
-        if with_choice:
-            result.choice_norm[key] = choice_index(result.choice[key], result.td[key], kind)
-    result.meta = {
-        "seconds": time.perf_counter() - started, "n_segments": net.n_segments,
-        "approximate_global": info["approximate"], "pivots": info["pivots"],
-        "sampled_components": info["sampled_components"], "max_exact_segments": max_exact,
-    }
+                result.choice["n"] = ch
+        for key in result.nc:
+            result.integration[key] = integration_index(result.nc[key], result.td[key], kind)
+            if with_choice:
+                result.choice_norm[key] = choice_index(result.choice[key], result.td[key], kind)
+        result.meta = {
+            "seconds": time.perf_counter() - started, "n_segments": net.n_segments,
+            "approximate_global": info["approximate"], "pivots": info["pivots"],
+            "sampled_components": info["sampled_components"], "max_exact_segments": max_exact,
+        }
+        return result
+
+    can_memo = (
+        HAS_FAST
+        and _fast is not None
+        and _local_pass is _ORIG_LOCAL_PASS
+        and _global_pass is _ORIG_GLOBAL_PASS
+        and state_matrix is _ORIG_STATE_MATRIX
+        and dijkstra is _ORIG_DIJKSTRA
+    )
+    if can_memo:
+        params_key = (
+            kind, float(topological_turn_deg), tuple(wanted),
+            bool(with_choice), max_exact, pivots, seed,
+        )
+        result = _fast.cached_analyse_network(
+            net, params_key, _compute, lambda cached: _copy_analysis_result(cached, time.perf_counter() - started),
+        )
+    else:
+        result = _compute()
+
     if progress is not None:
         progress(1.0, "เสร็จสิ้น")
     return result
@@ -5386,6 +5583,8 @@ def highway_summary(
 ) -> pd.DataFrame:
     """Length-weighted mean score per OSM ``highway`` class — a quick sanity check of the gradient."""
     idx = np.flatnonzero(mask & np.isfinite(score))
+    if len(idx) == 0:
+        return pd.DataFrame(columns=["highway", "segments", "length_km", "mean_score", "mean_value"])
     frame = pd.DataFrame({
         "highway": [net.seg_highway[s] or "(ไม่ระบุ)" for s in idx],
         "length_km": net.seg_len[idx] / 1000.0,
@@ -5563,6 +5762,8 @@ def _flat_pieces(lines: Sequence[_Line], first: int = 0) -> Tuple[np.ndarray, ..
 
 def _nearest_piece(pieces: Tuple[np.ndarray, ...], p: np.ndarray) -> Optional[Tuple[int, float, float]]:
     """``(line, arc position, distance)`` of the point on any line closest to ``p``."""
+    if HAS_FAST:
+        return _fast.nearest_piece_fast(pieces, p)
     p0, p1, owner, t0 = pieces
     if not len(p0):
         return None
@@ -5579,6 +5780,8 @@ def _crossings(pieces: Tuple[np.ndarray, ...], xy: np.ndarray, cum: np.ndarray) 
 
     Parallel overlaps are not crossings (a new road laid on top of an old one joins it only at its ends).
     """
+    if HAS_FAST:
+        return _fast.crossings_fast(pieces, xy, cum)
     p0, p1, owner, t0 = pieces
     lo, hi = xy.min(axis=0), xy.max(axis=0)
     near = np.flatnonzero((np.minimum(p0, p1) <= hi).all(axis=1) & (np.maximum(p0, p1) >= lo).all(axis=1))
@@ -6016,6 +6219,9 @@ def _parse_coordinates(coord_text: str) -> List[List[float]]:
     return coords
 
 
+_ORIG_PARSE_COORDINATES = _parse_coordinates
+
+
 @st.cache_data(show_spinner=False, max_entries=1)
 def _parse_kml_to_geojson() -> Optional[Dict[str, Any]]:
     """Parse the bundled railway KML into a GeoJSON FeatureCollection.
@@ -6026,6 +6232,8 @@ def _parse_kml_to_geojson() -> Optional[Dict[str, Any]]:
     """
     if not _KML_FILE_PATH.exists():
         return None
+    if _fast is not None and HAS_SCIPY and _parse_coordinates is _ORIG_PARSE_COORDINATES:
+        return _fast.fast_parse_kml_file(_KML_FILE_PATH, _KML_NS["kml"])
 
     try:
         tree = ET.parse(str(_KML_FILE_PATH))
@@ -7134,7 +7342,8 @@ def draw_evidence_zone(ctx: Ctx) -> Any:
     evidence = ctx.evidence
     peak = evidence["plan"].get("peak")
     group = folium.FeatureGroup(name="Peak colour zone (ผังสีสูงสุด)", show=True)
-    zone_color = "#d62828" if not peak else "#%02x%02x%02x" % tuple(peak["rgb"])
+    rgb = peak.get("rgb") if peak else None
+    zone_color = ("#%02x%02x%02x" % tuple(rgb[:3])) if rgb is not None and len(rgb) >= 3 else "#d62828"
     for zone in evidence["plan"].get("zones", []):
         if zone.get("polygon"):
             folium.GeoJson(
@@ -7281,6 +7490,8 @@ def draw_cbd_zone(ctx: Ctx) -> Any:
 
 def _build_railway_compact(railway_geojson: Dict[str, Any]) -> Tuple[str, str]:
     """Pack railway LineString/Polygon features into 5-dp flat lat/lon JSON arrays."""
+    if _fast is not None:
+        return _fast.fast_build_railway_compact(railway_geojson, COORD_DECIMALS)
     lines: List[List[float]] = []
     polys: List[List[float]] = []
     dec = COORD_DECIMALS
@@ -8461,13 +8672,17 @@ def render_map(ctx: Ctx) -> None:
     if legend is not None:
         m.get_root().add_child(legend)
     # returned_objects=[] → แผนที่ไม่ส่งอะไรกลับ: คลิก/เลื่อน/ซูมไม่ trigger Streamlit rerun ทั้งหน้า
-    st_folium(
-        m,
-        height=MAP_HEIGHT_PX,
-        use_container_width=True,
-        key="main_map",
-        returned_objects=[],
-    )
+    map_kwargs = dict(height=MAP_HEIGHT_PX, use_container_width=True, key="main_map", returned_objects=[])
+    payload = None
+    if _fast is not None and _fast.is_unpatched_st_folium(st_folium):
+        try:
+            payload = _fast.prepare_st_folium_payload(m, **map_kwargs)
+        except Exception:
+            payload = None
+    if payload is not None:
+        _fast.invoke_st_folium_payload(payload)
+    else:
+        st_folium(m, **map_kwargs)
     for warning in warnings:
         st.warning(f"⚠️ แสดงชั้นนี้ไม่ได้ — {warning}")
 
